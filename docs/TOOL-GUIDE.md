@@ -24,7 +24,7 @@ path with `/`.
 ## tool.js
 
 ```js
-import { h, field, select, segmented, copyButton, numberInput, readNumber, debounce } from '../../assets/js/ui.js';
+import { h, field, select, segmented, copyButton, numberInput, readNumber, debounce, nextId, icon, clear } from '../../assets/js/ui.js';
 
 export default {
   mount(root, ctx) {
@@ -52,6 +52,9 @@ entered in `ctx.store` so it survives that — except secrets and private text
 | `ctx.store` | `get(key, fallback)`, `set(key, value)`, `remove(key)` — JSON in localStorage, namespaced to the tool, never throws |
 | `ctx.toast(msg)` | brief confirmation, announced to screen readers |
 | `ctx.copy(text)` | copy to clipboard and confirm |
+
+`h()` skips `null`/`false` children, but the browser's own `el.append(null)`
+writes the text "null" — pass possibly-empty children through `h()`.
 
 Export pure logic (conversion maths, parsers, generators) as **named exports**
 so tests can import and check them directly in Node. Keep DOM code inside

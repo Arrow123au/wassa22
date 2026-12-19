@@ -839,6 +839,8 @@ input[type='range'] {
 }
 
 .table-wrap {
+  /* Positioned so visually-hidden text inside a scrolled table is clipped with it. */
+  position: relative;
   overflow-x: auto;
   border: 1px solid var(--line);
   border-radius: var(--radius);
