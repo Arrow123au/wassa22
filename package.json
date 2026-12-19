@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "start": "node tests/serve.mjs",
-    "test": "node --test --test-concurrency=1 tests/",
+    "test": "node --test --test-concurrency=1 \"tests/*.test.mjs\"",
     "check:strings": "node tests/check-strings.mjs"
   },
   "license": "MIT"

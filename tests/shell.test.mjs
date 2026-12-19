@@ -7,8 +7,11 @@ test('home lists every tool and search narrows the list', async () => {
   try {
     await site.goto();
     assert.equal(await site.page.locator('#tool-tray a').count(), 10);
-    await site.page.fill('#tool-search', 'password');
+    await site.page.fill('#tool-search', 'text-counter');
     assert.equal(await site.page.locator('#tool-tray a').count(), 1);
+    // Several tools mention passwords (generator, Wi-Fi QR codes); the generator must be among them.
+    await site.page.fill('#tool-search', 'password');
+    assert.ok((await site.page.locator('#tool-tray a[href="#/password-generator"]').count()) === 1);
     await site.page.fill('#tool-search', 'zzzzzz');
     assert.equal(await site.page.locator('#tool-tray a').count(), 0);
     assert.match(await site.page.locator('.tray-empty').innerText(), /zzzzzz/);

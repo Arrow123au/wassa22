@@ -1,0 +1,256 @@
+/* World clock — only what the shared classes cannot do: the city rows, the
+   search results and the hour-by-hour meeting table. Colours come from the
+   site tokens so dark mode follows. */
+
+[data-tool='world-clock'] .wc-top {
+  align-items: center;
+}
+
+/* The local clock is the one thing to read from across the room. */
+[data-tool='world-clock'] .wc-now {
+  font-size: clamp(2.25rem, 1.3rem + 4.6vw, 3.75rem);
+  line-height: 1.15;
+}
+[data-tool='world-clock'] .wc-sub {
+  font-weight: 600;
+}
+
+[data-tool='world-clock'] .wc-tag {
+  display: inline-block;
+  padding: 0 0.5em;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  color: var(--ink);
+  font-size: var(--step--1);
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+/* ---------------------------------------------------------- city rows ---- */
+
+[data-tool='world-clock'] .wc-list {
+  display: flex;
+  flex-direction: column;
+  container-type: inline-size;
+}
+[data-tool='world-clock'] .wc-city {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    'info clock'
+    'actions actions';
+  align-items: center;
+  gap: 0.125rem 0.75rem;
+  padding-block: 0.75rem 0.375rem;
+  border-block-end: 1px solid var(--line);
+}
+[data-tool='world-clock'] .wc-city:first-child {
+  padding-block-start: 0;
+}
+[data-tool='world-clock'] .wc-city:last-child {
+  border-block-end: 0;
+  padding-block-end: 0;
+}
+[data-tool='world-clock'] .wc-city__info {
+  grid-area: info;
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  min-inline-size: 0;
+}
+[data-tool='world-clock'] .wc-city__name {
+  font-size: 1.0625rem;
+  font-weight: 700;
+  line-height: 1.35;
+}
+[data-tool='world-clock'] .wc-city__clock {
+  grid-area: clock;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.125rem;
+  text-align: end;
+}
+[data-tool='world-clock'] .wc-city__time {
+  font-size: var(--step-2);
+  font-weight: 800;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* Zero width plus min 100%: the day line wraps under the time instead of
+   widening the column and squeezing the city name on a phone. */
+[data-tool='world-clock'] .wc-city__day {
+  inline-size: 0;
+  min-inline-size: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 0.125rem 0.375rem;
+  font-size: var(--step--1);
+  color: var(--ink-soft);
+}
+[data-tool='world-clock'] .wc-city__date {
+  white-space: nowrap;
+}
+[data-tool='world-clock'] .wc-city__actions {
+  grid-area: actions;
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.25rem;
+}
+@container (min-width: 28rem) {
+  [data-tool='world-clock'] .wc-city {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas: 'info clock actions';
+    padding-block: 0.625rem;
+  }
+}
+
+/* ------------------------------------------------------ search results ---- */
+
+[data-tool='world-clock'] .wc-results {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+[data-tool='world-clock'] .wc-result {
+  inline-size: 100%;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 0.75rem;
+  text-align: start;
+}
+[data-tool='world-clock'] .wc-result__name {
+  font-weight: 700;
+}
+[data-tool='world-clock'] .wc-result__meta {
+  font-size: var(--step--1);
+  font-weight: 400;
+  color: var(--ink-soft);
+}
+
+/* ------------------------------------------------------------- convert ---- */
+
+/* Date and time boxes have a wide intrinsic size on some phones. */
+[data-tool='world-clock'] input[type='date'],
+[data-tool='world-clock'] input[type='time'] {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+[data-tool='world-clock'] .wc-notice {
+  padding: 0.625rem 0.75rem;
+  background: var(--sunken);
+  border-inline-start: 4px solid var(--mark);
+  border-radius: var(--radius-sm);
+  font-size: var(--step--1);
+}
+
+[data-tool='world-clock'] .wc-elsewhere th.wc-place {
+  color: var(--ink);
+  font-size: inherit;
+  font-weight: 700;
+}
+[data-tool='world-clock'] .wc-place__name {
+  display: block;
+}
+[data-tool='world-clock'] .wc-place .note {
+  font-weight: 400;
+}
+[data-tool='world-clock'] .wc-strong {
+  display: block;
+  font-size: 1.0625rem;
+  font-weight: 800;
+  white-space: nowrap;
+}
+[data-tool='world-clock'] .wc-when {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.125rem 0.375rem;
+}
+[data-tool='world-clock'] .wc-elsewhere th.wc-place,
+[data-tool='world-clock'] .wc-elsewhere td {
+  vertical-align: top;
+}
+
+/* ------------------------------------------------------- meeting table ---- */
+
+[data-tool='world-clock'] .wc-best {
+  font-weight: 700;
+}
+[data-tool='world-clock'] .wc-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1.25rem;
+}
+[data-tool='world-clock'] .wc-mark {
+  display: inline-block;
+  inline-size: 1em;
+  text-align: center;
+  color: var(--ink-soft);
+}
+[data-tool='world-clock'] .wc-mark--work {
+  color: var(--blue);
+}
+[data-tool='world-clock'] .wc-meet {
+  font-size: var(--step--1);
+}
+[data-tool='world-clock'] .wc-meet th,
+[data-tool='world-clock'] .wc-meet td {
+  padding: 0.375rem 0.625rem;
+  background: var(--surface);
+}
+[data-tool='world-clock'] .wc-meet tbody th,
+[data-tool='world-clock'] .wc-meet tbody td {
+  white-space: nowrap;
+}
+[data-tool='world-clock'] .wc-meet thead th {
+  vertical-align: bottom;
+  color: var(--ink);
+  font-weight: 700;
+  line-height: 1.3;
+  min-inline-size: 5.5rem;
+}
+/* The first column is the one the hours are counted in: keep it in view. */
+[data-tool='world-clock'] .wc-meet tr > :first-child {
+  position: sticky;
+  inset-inline-start: 0;
+  border-inline-end: 1px solid var(--line);
+}
+[data-tool='world-clock'] .wc-meet tbody th {
+  font-size: inherit;
+}
+[data-tool='world-clock'] .wc-cell--asleep,
+[data-tool='world-clock'] .wc-meet tbody th.wc-cell--asleep {
+  color: var(--ink-soft);
+  font-weight: 400;
+}
+[data-tool='world-clock'] .wc-cell--awake,
+[data-tool='world-clock'] .wc-meet tbody th.wc-cell--awake {
+  color: var(--ink);
+  font-weight: 400;
+}
+[data-tool='world-clock'] .wc-cell--work,
+[data-tool='world-clock'] .wc-meet tbody th.wc-cell--work {
+  color: var(--ink);
+  font-weight: 700;
+}
+[data-tool='world-clock'] .wc-cell__shift {
+  margin-inline-start: 0.2em;
+  font-size: 0.75em;
+  font-weight: 400;
+  color: var(--ink-soft);
+}
+/* Hours that suit everyone: a tinted band plus a mark in the last column. */
+[data-tool='world-clock'] .wc-meet__row--awake > *,
+[data-tool='world-clock'] .wc-meet__row--work > * {
+  background: var(--sunken);
+}
+[data-tool='world-clock'] .wc-meet .wc-meet__all {
+  min-inline-size: 0;
+  text-align: center;
+}
