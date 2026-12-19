@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <title>Benri — Handy tools for everyday tasks</title>
+    <meta
+      name="description"
+      content="Free, with no sign-up. Unit converter, world clock, QR codes, passwords and more, in 10 languages. Every tool runs on your device."
+    />
+    <meta name="theme-color" content="#f2f4fa" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link rel="icon" href="assets/icons/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="assets/icons/icon-180.png" />
+
+    <link rel="alternate" hreflang="x-default" href="./" />
+    <link rel="alternate" hreflang="en" href="./?lang=en" />
+    <link rel="alternate" hreflang="ja" href="./?lang=ja" />
+    <link rel="alternate" hreflang="zh-Hans" href="./?lang=zh" />
+    <link rel="alternate" hreflang="es" href="./?lang=es" />
+    <link rel="alternate" hreflang="fr" href="./?lang=fr" />
+    <link rel="alternate" hreflang="de" href="./?lang=de" />
+    <link rel="alternate" hreflang="pt" href="./?lang=pt" />
+    <link rel="alternate" hreflang="ko" href="./?lang=ko" />
+    <link rel="alternate" hreflang="ar" href="./?lang=ar" />
+    <link rel="alternate" hreflang="hi" href="./?lang=hi" />
+
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Benri — Handy tools for everyday tasks" />
+    <meta
+      property="og:description"
+      content="Free tools in 10 languages that run on your device: unit converter, world clock, QR codes, passwords and more."
+    />
+
+    <script src="assets/js/boot.js"></script>
+    <link rel="stylesheet" href="assets/css/base.css" />
+    <link rel="modulepreload" href="assets/js/app.js" />
+  </head>
+  <body>
+    <a class="skip-link" href="#app">Skip to content</a>
+    <main id="app" tabindex="-1">
+      <noscript>
+        <section class="home-intro">
+          <h1 class="home-intro__title">Benri needs JavaScript</h1>
+          <p class="home-intro__text">
+            Every tool on this site runs in your browser, so JavaScript has to be turned on. Nothing you type is sent
+            anywhere.
+          </p>
+        </section>
+      </noscript>
+    </main>
+    <div id="toast" class="toast" role="status" aria-live="polite" data-visible="false"></div>
+    <script type="module" src="assets/js/app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,187 @@
+# How a Benri tool is built
+
+Benri is a static site with **no build step and no dependencies**: plain ES
+modules, served as files. It must work from any sub-path (GitHub Pages serves it
+at `/wassa22/`), offline, on a five-year-old phone, in ten languages including
+right-to-left Arabic. Read this page and the reference tool
+(`tools/text-counter/`) before writing a tool.
+
+## Files
+
+Each tool owns one folder and one test file. Touch nothing else.
+
+```
+tools/<id>/tool.js      the tool (default export with mount())
+tools/<id>/strings.js   every string the tool shows, in all ten languages
+tools/<id>/…            anything else the tool needs (data, vendored code)
+tests/<id>.test.mjs     tests
+```
+
+The tool is already listed in `assets/js/registry.js` and `sw.js`; do not edit
+those. All imports are **relative** (`../../assets/js/ui.js`) — never start a
+path with `/`.
+
+## tool.js
+
+```js
+import { h, field, select, segmented, copyButton, numberInput, readNumber, debounce } from '../../assets/js/ui.js';
+
+export default {
+  mount(root, ctx) {
+    // build the UI inside `root`
+    return () => { /* optional cleanup: stop timers, remove window listeners */ };
+  },
+};
+```
+
+`mount` is called every time the tool page opens **and again whenever the
+language changes** (after the cleanup function runs). Keep what the person
+entered in `ctx.store` so it survives that — except secrets and private text
+(passwords, pasted text), which must never be stored.
+
+`ctx`:
+
+| | |
+|---|---|
+| `ctx.t(key, vars?)` | this tool's string in the current language (`{name}` placeholders) |
+| `ctx.tc(key)` | shared words: `copy copied clear reset download swap close add remove start stop` |
+| `ctx.lang` | `en ja zh es fr de pt ko ar hi` |
+| `ctx.locale` | BCP 47 tag for `Intl.*` (Arabic and Hindi are pinned to Latin digits) |
+| `ctx.dir` | `ltr` or `rtl` |
+| `ctx.fmt` | `number(n, opts)`, `date(d, opts)`, `list(items)`, `plural(n)`, `relative(n, unit)` — all in the current locale |
+| `ctx.store` | `get(key, fallback)`, `set(key, value)`, `remove(key)` — JSON in localStorage, namespaced to the tool, never throws |
+| `ctx.toast(msg)` | brief confirmation, announced to screen readers |
+| `ctx.copy(text)` | copy to clipboard and confirm |
+
+Export pure logic (conversion maths, parsers, generators) as **named exports**
+so tests can import and check them directly in Node. Keep DOM code inside
+`mount`. Module top level must not touch `window`/`document`.
+
+## Rules that are not negotiable
+
+- **No network.** No fetch, no CDN, no fonts, no analytics. The page has a strict
+  Content-Security-Policy (`default-src 'self'`): inline `<script>`, inline
+  `style="…"` attributes in markup strings, `eval` and remote anything are
+  blocked. Setting `el.style.x = …` from JS (or `h(tag, { style: { … } })`) is fine.
+- **No `innerHTML`**, `insertAdjacentHTML` or `document.write`. Build DOM with
+  `h()`; text goes in as text. User input must never become markup.
+- **Every visible string comes from `strings.js`** in all ten languages — labels,
+  placeholders, errors, `aria-label`s, option names, units. No English left in
+  the code. Numbers and dates are formatted with `ctx.fmt` (never
+  `toFixed`/`toLocaleString()` with no locale, never hand-built dates).
+- **Numbers people type** go through `numberInput()` / `readNumber()` (or
+  `parseLocaleNumber(text, ctx.locale)`), never `<input type="number">` and
+  never `parseFloat`: half the world types `1,5`.
+- **Right-to-left works.** Use the shared classes and CSS logical properties
+  (`margin-inline-start`, `inset-inline-end`, `text-align: start`). Never
+  `left`/`right`. Things that are inherently left-to-right (numbers, codes,
+  URLs, hex colours, passwords) get class `ltr`.
+- **Accessible.** Every control has a visible `<label>` (use `field()`), or an
+  `aria-label` if it is icon-only. Everything works with the keyboard alone.
+  Results that change as you type are in a region with `role="status"` or
+  `aria-live="polite"` (debounced, so it is not noisy). Touch targets are at
+  least 44 px. Errors say what is wrong and how to fix it, next to the field,
+  with `aria-invalid` on the field. Colour is never the only signal.
+- **Phones first.** Nothing scrolls sideways at 320 px wide in any language
+  (German and Hindi strings are long — let things wrap). 
+- **Instant.** Results update as the person types; no "Calculate" button unless
+  the work is slow or random (e.g. "New password").
+- **Honest edge cases.** Empty input shows an empty/neutral result, not `NaN`,
+  `undefined`, `Invalid Date` or an error. Division by zero, huge numbers,
+  negative numbers, emoji, 10 000-character input: all handled on purpose.
+
+## Styling
+
+Use the shared classes from `assets/css/base.css`. Do **not** add a stylesheet
+unless the tool truly needs something the shared classes cannot do; if it does,
+put `tools/<id>/tool.css` next to the tool and load it once from `mount` with
+
+```js
+const CSS = new URL('./tool.css', import.meta.url).href;
+if (!document.querySelector(`link[href="${CSS}"]`)) document.head.append(h('link', { rel: 'stylesheet', href: CSS }));
+```
+
+Scope every selector under `[data-tool="<id>"]`, use only the colour tokens
+(`var(--ink)`, `--ink-soft`, `--surface`, `--sunken`, `--paper`, `--line`,
+`--line-strong`, `--blue`, `--blue-deep`, `--on-blue`, `--mark`, `--on-mark`,
+`--danger`, `--ok`) so dark mode works, and never hard-code a colour.
+
+| Class | Use |
+|---|---|
+| `stack` (`stack--tight`, `stack--loose`) | vertical spacing between children |
+| `row` (`row--center`, `row--between`) | children in a line, wrapping; `.field` children share the width |
+| `tool-grid` | two columns on wide screens, one on phones |
+| `panel`, `panel__title` | a bordered sheet grouping controls or a result; `h2.panel__title` for its heading |
+| `field`, `field__label`, `field__hint` | made by `field(label, control, { hint })` |
+| `input`, `select`, `textarea` | form controls (`input--code` for monospace) |
+| `check` | `<label class="check"><input type="checkbox"> text</label>` |
+| `btn`, `btn--primary`, `btn--quiet`, `btn--danger`, `btn--icon`, `btn-row` | buttons |
+| `segmented` | made by `segmented(legend, options, { value, onchange })` — pick one of a few modes |
+| `result`, `result__label`, `result__value` (`result__value--small`), `result__unit` | **the answer**: one big highlighted figure per tool view |
+| `stats` + `stat` | `<dl class="stats"><div class="stat"><dt>label</dt><dd>value</dd></div>…` grid of figures |
+| `output` | read-only monospace text the person will copy |
+| `table-wrap` > `table` (`td.num` right-aligns) | tabular results |
+| `note`, `hint`, `error`, `ok` | small grey text, error text, success text |
+| `ltr`, `mono`, `visually-hidden`, `divider` | utilities |
+
+The page already shows the tool's name (`<h1>`) and description above `root`, so
+do not repeat them. Headings inside the tool start at `<h2>`.
+
+## strings.js
+
+```js
+export default {
+  en: { name: '…', description: '…', keywords: '…', /* everything else */ },
+  ja: { … }, zh: { … }, es: { … }, fr: { … }, de: { … }, pt: { … }, ko: { … }, ar: { … }, hi: { … },
+};
+```
+
+- `name` (2–3 words), `description` (one plain sentence saying what it does) and
+  `keywords` (comma-separated words people would search for, in that language)
+  are required. All ten languages must have exactly the same keys and the same
+  `{placeholders}`.
+- `zh` is Simplified Chinese, `pt` is Brazilian Portuguese, `es` is neutral
+  Spanish, `ar` is Modern Standard Arabic, `hi` is everyday Hindi in Devanagari
+  (common English loanwords like टूल, कॉपी are natural).
+- Write like a person, not a manual: plain verbs, sentence case, no exclamation
+  marks, no "please". Say what a control does ("Copy password"), not how it is
+  built. Translate meaning, not words — a native speaker should not be able to
+  tell it was translated. Use each language's own punctuation and quotation
+  marks. Informal "you" in German (du), French uses vous, Spanish tú, Portuguese você.
+- Do not build sentences by gluing translated fragments together; word order
+  differs. Use one string with placeholders (`'{count} days left'`), and for
+  plurals pick the string with `ctx.fmt.plural(n)` (`one`, `other`, plus
+  `zero/two/few/many` in Arabic) — or better, phrase it so no plural is needed
+  ("Days: 3"). Prefer `Intl` for units, dates, lists and durations
+  (`ctx.fmt.number(5, { style: 'unit', unit: 'kilometer', unitDisplay: 'long' })`).
+
+## Tests
+
+`tests/<id>.test.mjs` uses Node's built-in runner and Playwright (already
+installed; do not install anything):
+
+```js
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { open, LANG_CODES } from './helpers.mjs';
+import { convert } from '../tools/<id>/tool.js';   // pure logic, tested directly
+
+test('…', async () => {
+  const site = await open({ lang: 'en' });          // options: lang, viewport, colorScheme
+  try {
+    await site.goto('<id>');
+    // drive site.page …
+    assert.deepEqual(site.errors, []);              // console errors, exceptions, CSP violations
+  } finally {
+    await site.close();
+  }
+});
+```
+
+Run one file with `node --test tests/<id>.test.mjs`; `node tests/check-strings.mjs`
+checks that all ten languages have the same keys. Cover: the pure logic against
+independently known answers, the main flow in the browser, empty and invalid
+input, the tool mounting cleanly in all ten languages (`LANG_CODES`) with no
+errors and no sideways scroll at 320 px, and state surviving a language switch.
+
+Preview by hand: `node tests/serve.mjs` then open `http://localhost:4173/?lang=ar#/<id>`.

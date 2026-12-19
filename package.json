@@ -1,0 +1,13 @@
+{
+  "name": "benri",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Benri — handy everyday tools in 10 languages. A static site with no build step.",
+  "type": "module",
+  "scripts": {
+    "start": "node tests/serve.mjs",
+    "test": "node --test --test-concurrency=1 tests/",
+    "check:strings": "node tests/check-strings.mjs"
+  },
+  "license": "MIT"
+}
