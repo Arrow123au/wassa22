@@ -128,6 +128,8 @@ function describe() {
   document.querySelectorAll('link[rel="canonical"], link[rel="alternate"][hreflang]').forEach((el) => el.remove());
   const page = currentPage();
   if (!isPage(page.id)) return; // "not found" is no page to point anyone to
+  // Arrived from 404.html: its "noindex" is not about this page.
+  document.querySelectorAll('meta[name="robots"]').forEach((el) => el.remove());
   const self = page.lang || page.id ? pageUrl(getLang(), page.id) : BASE;
   document.head.append(
     h('link', { rel: 'canonical', href: self }),

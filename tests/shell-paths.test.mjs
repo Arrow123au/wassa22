@@ -326,12 +326,16 @@ test('unknown addresses show the app’s own “not found” page, answered with
       assert.equal(await page.locator('link[rel="canonical"], link[rel="alternate"]').count(), 0, path);
       assert.equal(await page.getAttribute('#app .back-link', 'href'), `${B()}${lang}/`, path);
       assert.equal(await page.title(), SITE_NAME);
+      assert.equal(await page.locator('meta[name="robots"][content="noindex"]').count(), 1, path);
     }
     await mark(page);
     await page.click('#app .back-link');
     await showing(page, '', 'ko');
     assert.equal(await page.evaluate(() => location.href), `${B()}ko/`);
     assert.equal(await sameDocument(page), true);
+    // The "noindex" of 404.html is not about the page reached from it.
+    assert.equal(await page.locator('meta[name="robots"]').count(), 0);
+    assert.equal(await page.getAttribute('link[rel="canonical"]', 'href'), `${B()}ko/`);
     assert.deepEqual(besides404(site.errors), []);
   } finally {
     await site.close();

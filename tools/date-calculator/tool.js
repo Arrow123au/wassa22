@@ -362,17 +362,19 @@ export default {
       });
       input.value = value;
       const error = h('p', { class: 'field__hint error', id: `${id}-error`, hidden: true }, t('dateError'));
-      const save = () => {
-        // Only a real date (or an emptied box) is remembered, never stray text.
-        store.set(key, parseISODate(input.value) ? input.value.trim() : '');
-        onchange();
-      };
-      input.addEventListener('input', save);
-      input.addEventListener('change', save);
       // 30 February, or a day and month with no year, never reaches .value:
       // the browser reports it only as badInput. Nothing is said while it is
       // being typed; once the box is left like that, the error explains it.
       const unreadable = () => Boolean(input.validity && input.validity.badInput);
+      const save = () => {
+        // Only a real date (or an emptied box) is remembered, never stray text.
+        // Firefox also fires input for a date that does not exist (value ''
+        // with badInput): that box is not empty, so the last real date stays.
+        if (!unreadable()) store.set(key, parseISODate(input.value) ? input.value.trim() : '');
+        onchange();
+      };
+      input.addEventListener('input', save);
+      input.addEventListener('change', save);
       let leftUnreadable = false;
       input.addEventListener('blur', () => {
         const now = unreadable();

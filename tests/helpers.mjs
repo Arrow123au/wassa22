@@ -61,6 +61,11 @@ export async function serveBuilt() {
   };
 }
 
+// Only Chromium knows the clipboard permissions. Firefox lets a test page read
+// the clipboard with these preferences instead (no paste prompt).
+const FIREFOX_CLIPBOARD = { 'dom.events.testing.asyncClipboard': true, 'dom.events.asyncClipboard.readText': true, 'dom.events.asyncClipboard.clipboardItem': true };
+const withoutClipboard = (list) => list.filter((name) => !name.startsWith('clipboard-'));
+
 /** `server`: a server from serveBuilt() to use instead of serving the repository; close() leaves it running. */
 export async function open({ lang = 'en', viewport = { width: 1280, height: 800 }, colorScheme = 'light', contextOptions = {}, server: given = null } = {}) {
   // BENRI_BROWSER=firefox (or webkit) runs the same tests in another engine;
@@ -68,8 +73,14 @@ export async function open({ lang = 'en', viewport = { width: 1280, height: 800 
   const engine = process.env.BENRI_BROWSER || 'chromium';
   const chromium = loadPlaywright()[engine];
   const server = given ? { url: given.url, close: () => given.stop() } : await startServer();
-  const browser = await chromium.launch();
-  const context = await browser.newContext({ viewport, colorScheme, locale: 'en-US', ...contextOptions });
+  const browser = await chromium.launch(engine === 'firefox' ? { firefoxUserPrefs: FIREFOX_CLIPBOARD } : {});
+  const options = { viewport, colorScheme, locale: 'en-US', ...contextOptions };
+  if (engine !== 'chromium' && options.permissions) options.permissions = withoutClipboard(options.permissions);
+  const context = await browser.newContext(options);
+  if (engine !== 'chromium') {
+    const grant = context.grantPermissions.bind(context);
+    context.grantPermissions = (list, opts) => grant(withoutClipboard(list), opts);
+  }
   const page = await context.newPage();
   const errors = [];
   let stopped = false;
