@@ -13,6 +13,13 @@
 // do not fail — and the decoder-free checks below still run: published
 // capacities, finder/timing/alignment patterns, format and version bits against
 // the tables in ISO/IEC 18004, a published codeword example, and snapshots.
+//
+// A second, optional reader is ZXing-C++ (the npm package zxing-wasm), the
+// engine inside many phone apps. It is asked to guess the text encoding the
+// way they do when a code carries no ECI marker, which checks that Japanese,
+// Arabic and emoji are read back as UTF-8:
+//
+//   npm install --prefix "$HOME/.cache/benri-dev" jsqr zxing-wasm
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -35,7 +42,9 @@ import {
   isEmail,
   LEVELS,
   mailtoPayload,
+  normalizeHex,
   normalizeUrl,
+  readOptions,
   segmentMode,
   smsPayload,
   svgPath,
@@ -43,8 +52,12 @@ import {
   toPng,
   toPngCompressed,
   toSvg,
+  typedLength,
+  typedLimit,
+  TYPES,
   vcardPayload,
   wifiPayload,
+  zlibDeflate,
 } from '../tools/qr-code/tool.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -63,6 +76,34 @@ function loadDecoder() {
 }
 const jsQR = loadDecoder();
 const needsDecoder = jsQR ? {} : { skip: 'jsQR is not installed, so decoding is not checked. See the top of this file for the one-line install.' };
+
+/** ZXing-C++ compiled to WebAssembly, or null. */
+async function loadZxingCpp() {
+  const dirs = [process.env.QR_DECODER_DIR, ROOT, ...(process.env.NODE_PATH || '').split(path.delimiter)].filter(Boolean);
+  for (const dir of dirs) {
+    try {
+      const require = createRequire(path.join(dir, 'noop.js'));
+      const reader = require('zxing-wasm/reader');
+      const wasm = require.resolve('zxing-wasm/reader/zxing_reader.wasm');
+      await reader.prepareZXingModule({ overrides: { wasmBinary: await readFile(wasm) }, fireImmediately: true });
+      return reader;
+    } catch {
+      /* try the next place */
+    }
+  }
+  return null;
+}
+const zxingCpp = await loadZxingCpp();
+const needsZxing = zxingCpp ? {} : { skip: 'zxing-wasm is not installed, so the second reader is not used. See the top of this file.' };
+
+/** Text as ZXing-C++ reads it, guessing the encoding as phone apps do. */
+async function scanZxing({ rgba, width, height }) {
+  const found = await zxingCpp.readBarcodes(
+    { data: new Uint8ClampedArray(rgba), width, height, colorSpace: 'srgb' },
+    { formats: ['QRCode'], tryHarder: true, tryInvert: false, characterSet: 'Unknown' },
+  );
+  return found.length ? found[0].text : null;
+}
 
 // ------------------------------------------------------------- helpers ----
 
@@ -430,6 +471,151 @@ test('colour warnings use the WCAG contrast ratio', () => {
   assert.equal(colourProblem('#000000', '#000000'), 'low');
 });
 
+// How two real readers take a WIFI: text apart, written from their sources
+// rather than from the tool. ZXing (Android's barcode library, also used by
+// many scanner apps): ResultParser.matchSinglePrefixedField looks for the
+// first "S:" etc. anywhere and ends the value at the first semicolon with an
+// even number of backslashes before it; unescapeBackslash drops each escaping
+// backslash.
+function zxingWifi(text) {
+  assert.ok(text.startsWith('WIFI:'));
+  const raw = text.slice(5);
+  const field = (prefix) => {
+    let i = raw.indexOf(prefix);
+    if (i < 0) return null;
+    i += prefix.length;
+    const start = i;
+    for (;;) {
+      i = raw.indexOf(';', i);
+      if (i < 0) {
+        i = raw.length;
+        break;
+      }
+      let slashes = 0;
+      for (let j = i - 1; j >= 0 && raw[j] === '\\'; j -= 1) slashes += 1;
+      if (slashes % 2 === 0) break;
+      i += 1;
+    }
+    return raw.slice(start, i).replace(/\\([\s\S])/g, '$1');
+  };
+  return { type: field('T:'), ssid: field('S:'), password: field('P:'), hidden: field('H:') === 'true' };
+}
+// Android Settings (WifiQrCode.java, Android 10 and later): splits on every
+// semicolon not directly after a backslash, then removeBackSlash.
+function androidWifi(text) {
+  const parts = text.slice(5).split(/(?<!\\);/);
+  const get = (prefix) => {
+    const hit = parts.map((p) => p.replace(/^\s+/, '')).find((p) => p.startsWith(prefix));
+    return hit == null ? null : hit.slice(prefix.length);
+  };
+  const unescape = (value) => {
+    if (value == null) return null;
+    let out = '';
+    let escaped = false;
+    for (const ch of value) {
+      if (ch !== '\\' || escaped) {
+        out += ch;
+        escaped = false;
+      } else escaped = true;
+    }
+    return out;
+  };
+  return { type: get('T:'), ssid: unescape(get('S:')), password: unescape(get('P:')), hidden: String(get('H:')).toLowerCase() === 'true' };
+}
+
+test('Wi-Fi names and passwords with \\ ; , : " come back intact in two real parsers', () => {
+  const names = ['Café "Guest"; 5G', 'a,b:c', 'back\\slash', 'カフェ Wi-Fi', 'مقهى', '🍵 tea', ' lead', 'H:true', 'P:x;S:y', 'semi;', '"quoted"', '\\;', 'T:nopass', 'net\\'];
+  const passwords = ['p\\a:ss,w;ord 日本', ';;;;', '\\\\', '"', 'S:evil;P:other', 'T:nopass;', 'ends\\', 'plain-password', 'with space ', '密码😀'];
+  for (const [i, ssid] of names.entries()) {
+    for (const security of ['WPA', 'WEP', 'nopass']) {
+      const password = passwords[(i + security.length) % passwords.length];
+      const hidden = i % 2 === 0;
+      const text = wifiPayload({ ssid, password, security, hidden });
+      const expected = { type: security, ssid, password: security === 'nopass' ? null : password, hidden };
+      assert.deepEqual(zxingWifi(text), expected, `ZXing reading ${text}`);
+      // Android's split cannot tell an escaped backslash from an escaping one
+      // before a semicolon, so a value that ends in a backslash is cut short
+      // there whatever the generator does; every other value must survive.
+      if (!/\\$/.test(ssid) && !(security !== 'nopass' && /\\$/.test(password))) assert.deepEqual(androidWifi(text), expected, `Android reading ${text}`);
+    }
+  }
+});
+
+/** A vCard 3.0 reader written from RFC 2426, independent of the tool. */
+function readVcard(text) {
+  assert.ok(text.endsWith('\r\n') && !/[^\r]\n|\r(?!\n)/.test(text), 'CRLF line endings only');
+  const lines = text.replace(/\r\n[ \t]/g, '').split('\r\n').slice(0, -1);
+  assert.deepEqual([lines[0], lines[1], lines[lines.length - 1]], ['BEGIN:VCARD', 'VERSION:3.0', 'END:VCARD']);
+  // Text values: split structured ones on unescaped semicolons, then unescape.
+  const components = (value) => {
+    const out = [''];
+    for (let i = 0; i < value.length; i += 1) {
+      const c = value[i];
+      if (c === '\\') {
+        const next = value[(i += 1)];
+        out[out.length - 1] += next === 'n' || next === 'N' ? '\n' : next;
+      } else if (c === ';') out.push('');
+      else out[out.length - 1] += c;
+    }
+    return out;
+  };
+  const card = {};
+  for (const line of lines.slice(2, -1)) {
+    const colon = line.indexOf(':');
+    const [name, ...params] = line.slice(0, colon).split(';');
+    const value = line.slice(colon + 1);
+    card[name] = { params, value, parts: components(value) };
+  }
+  return card;
+}
+
+test('contact cards read back field by field, in any script', () => {
+  const people = [
+    { given: 'Léa', family: 'O’Brien; Jr.', org: 'Société, SA; Paris', phone: '+33 1 23 45 67 89', email: 'lea@example.fr', url: 'example.fr/a?b=1,2' },
+    { given: '太郎', family: '山田', org: '株式会社 便利', phone: '+81 90-1234-5678', email: 'taro@example.jp', url: 'https://例え.jp/' },
+    { given: 'محمد', family: 'العلي', org: 'شركة الرياض', phone: '+966 ٥٠ ١٢٣ ٤٥٦٧', email: '', url: '' },
+    { given: 'Ana 🌸', family: 'García', org: 'Back\\slash\nNew line, Inc.', phone: '', email: 'ana@example.com', url: '' },
+  ];
+  for (const person of people) {
+    const card = readVcard(vcardPayload(person, 'ja'));
+    assert.deepEqual(card.N.parts, [person.family, person.given, '', '', '']);
+    assert.ok(card.FN.parts[0].includes(person.given) && card.FN.parts[0].includes(person.family));
+    assert.deepEqual(card.ORG.parts, [person.org]);
+    if (person.phone) assert.equal(card.TEL.value, cleanPhone(person.phone));
+    else assert.equal(card.TEL, undefined);
+    if (person.email) assert.deepEqual([card.EMAIL.params, card.EMAIL.parts[0]], [['TYPE=INTERNET'], person.email]);
+    if (person.url) assert.equal(card.URL.value, normalizeUrl(person.url));
+  }
+  assert.equal(readVcard(vcardPayload(people[2])).TEL.value, '+966501234567');
+});
+
+test('damaged saved options fall back one by one and never throw', () => {
+  const store = (raw) => ({ get: () => JSON.parse(raw) });
+  const defaults = { type: 'text', size: 1024, level: 'M', margin: 4, fg: '#000000', bg: '#ffffff' };
+  for (const raw of [
+    '{"fg":{"toString":1}}',
+    '{"bg":{"valueOf":1,"toString":1}}',
+    '{"type":"constructor","size":"1024","level":"toString","margin":"4","fg":5,"bg":null}',
+    '{"type":"__proto__","size":1e308,"margin":-1,"level":["M"],"fg":["#fff"]}',
+    '{"__proto__":{"type":"wifi"}}',
+    '"options"',
+    '[1,2]',
+    'null',
+    '0',
+  ]) {
+    assert.deepEqual(readOptions(store(raw)), defaults, raw);
+  }
+  // Good fields survive next to damaged ones.
+  assert.deepEqual(readOptions(store('{"type":"wifi","size":512,"level":"H","margin":{"x":1},"fg":"#123","bg":{"toString":1}}')), {
+    ...defaults,
+    type: 'wifi',
+    size: 512,
+    level: 'H',
+    fg: '#112233',
+  });
+  for (const bad of [{ toString: 1 }, ['#fff'], 5, null, undefined, '#ggg', 'red']) assert.equal(normalizeHex(bad, '#abcdef'), '#abcdef');
+});
+
 // ------------------------------------------------- the symbol itself ----
 
 test('the smallest mode that fits the text is chosen', () => {
@@ -488,10 +674,12 @@ test('text that cannot fit is reported, not thrown', () => {
       const max = CAPACITY[mode][level];
       assert.equal(encode(ch.repeat(max), level).version, 40, `${mode} ${level}`);
       const over = encode(ch.repeat(max + 1), level);
-      assert.deepEqual(over, { ok: false, reason: 'too-long', mode, fitsLower: level !== 'L', maxChars: CAPACITY[mode].L });
+      // The figure offered is for the level in use: shortening to it gives a code.
+      assert.deepEqual(over, { ok: false, reason: 'too-long', mode, fitsLower: level !== 'L', maxChars: max });
+      assert.equal(encode(ch.repeat(over.maxChars), level).ok, true);
     }
   }
-  assert.equal(encode('a'.repeat(2954), 'H').fitsLower, false);
+  assert.deepEqual(encode('a'.repeat(2954), 'H'), { ok: false, reason: 'too-long', mode: 'byte', fitsLower: false, maxChars: 1273 });
   // Three-byte characters: about a third as many fit.
   assert.deepEqual(encode('あ'.repeat(1000), 'L'), { ok: false, reason: 'too-long', mode: 'byte', fitsLower: false, maxChars: 984 });
   // A pasted megabyte is turned away without trying to build it.
@@ -699,6 +887,35 @@ test('the PNG and SVG files decode to the input', needsDecoder, async () => {
   }
 });
 
+test('a second reader that guesses the encoding, as phone apps do, reads UTF-8 back', needsZxing, async () => {
+  // No ECI marker is written, so a reader has to guess between UTF-8,
+  // Shift_JIS and ISO-8859-1. Short and Japanese texts are where a wrong
+  // guess would show.
+  const texts = [
+    SAMPLES.japanese,
+    SAMPLES.arabic,
+    SAMPLES.hindi,
+    SAMPLES.emoji,
+    SAMPLES.wifi,
+    'é',
+    'Grüße',
+    '漢字',
+    'ｱｲｳｴｵ', // half-width katakana: also valid Shift_JIS
+    'テスト',
+    vcardPayload({ given: '太郎', family: '山田', org: '株式会社 便利', phone: '+81 90 1234 5678' }, 'ja'),
+    vcardPayload({ given: 'محمد', family: 'العلي', org: 'شركة' }),
+    vcardPayload({ given: 'Ana 🌸', family: 'García', org: 'Café; Bar, Inc.' }),
+    wifiPayload({ ssid: 'カフェ', password: 'パスワード12' }),
+  ];
+  for (const text of texts) {
+    for (const level of ['L', 'H']) {
+      const qr = encode(text, level);
+      const png = readPng(toPng(qr, { size: 1024, margin: 4 }));
+      assert.equal(await scanZxing(png), text, `${JSON.stringify(text).slice(0, 40)} at ${level}`);
+    }
+  }
+});
+
 // ------------------------------------------------------- in the browser ----
 
 const TOOL = '#tool-qr-code';
@@ -801,6 +1018,13 @@ test('typing a link draws a code; PNG and SVG download and decode', async () => 
     const svg = await download(page, `${TOOL} [data-qr="svg"]`);
     assert.equal(svg.name, 'qr-code.svg');
     assert.equal(svg.bytes.toString('utf8'), toSvg(expected, { size: 1024, margin: 4 }));
+    // A well-formed document on its own, as an editor would open it.
+    const parsed = await page.evaluate((text) => {
+      const doc = new DOMParser().parseFromString(text, 'image/svg+xml');
+      const root = doc.documentElement;
+      return { error: doc.getElementsByTagName('parsererror').length, name: root.localName, ns: root.namespaceURI, viewBox: root.getAttribute('viewBox'), paths: root.getElementsByTagName('path').length };
+    }, svg.bytes.toString('utf8'));
+    assert.deepEqual(parsed, { error: 0, name: 'svg', ns: 'http://www.w3.org/2000/svg', viewBox: `0 0 ${expected.size + 8} ${expected.size + 8}`, paths: 1 });
     // The browser accepts it as an image of the stated size.
     const natural = await page.evaluate(async (text) => {
       const img = new Image();
@@ -1138,6 +1362,522 @@ test('mounts in all ten languages at 320 px with no errors and no sideways scrol
       for (const label of labels) assert.ok(label.trim() && !/^[a-z]+(_\w+|([A-Z][a-z]+)+)$/.test(label.trim()), `${lang}: suspicious label ${JSON.stringify(label)}`);
       await page.evaluate(() => localStorage.clear());
     }
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+// --------------------------------------------------- review regressions ----
+
+/** RGBA pixels of a screenshot (8-bit RGB or RGBA PNG, any filter). */
+function readScreenshot(bytes) {
+  const buf = Buffer.from(bytes);
+  let p = 8;
+  let width;
+  let height;
+  let type;
+  const idat = [];
+  while (p < buf.length) {
+    const length = buf.readUInt32BE(p);
+    const kind = buf.toString('latin1', p + 4, p + 8);
+    const data = buf.subarray(p + 8, p + 8 + length);
+    if (kind === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      assert.equal(data[8], 8);
+      type = data[9];
+    } else if (kind === 'IDAT') idat.push(data);
+    p += 12 + length;
+  }
+  const channels = type === 6 ? 4 : 3;
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const stride = width * channels;
+  const out = new Uint8Array(height * stride);
+  for (let y = 0; y < height; y += 1) {
+    const filter = raw[y * (stride + 1)];
+    for (let x = 0; x < stride; x += 1) {
+      const v = raw[y * (stride + 1) + 1 + x];
+      const a = x >= channels ? out[y * stride + x - channels] : 0;
+      const b = y ? out[(y - 1) * stride + x] : 0;
+      const c = x >= channels && y ? out[(y - 1) * stride + x - channels] : 0;
+      const paeth = () => {
+        const q = a + b - c;
+        const [pa, pb, pc] = [Math.abs(q - a), Math.abs(q - b), Math.abs(q - c)];
+        return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      };
+      out[y * stride + x] = (v + [0, a, b, (a + b) >> 1, paeth()][filter]) & 255;
+    }
+  }
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < width * height; i += 1) rgba.set([out[i * channels], out[i * channels + 1], out[i * channels + 2], 255], i * 4);
+  return { rgba, width, height };
+}
+
+test('on screen the code stays dark on light with its quiet zone, in the dark theme and in forced colours', needsDecoder, async () => {
+  for (const contextOptions of [{}, { forcedColors: 'active' }]) {
+    const site = await open({ colorScheme: 'dark', contextOptions: { deviceScaleFactor: 1, ...contextOptions } });
+    const { page } = site;
+    try {
+      await site.goto('qr-code');
+      const url = 'https://example.com/dark?mode=1';
+      await page.fill(field('text'), url);
+      await waitForCode(page);
+      // What a camera pointed at the screen would see: only the frame, so
+      // the quiet zone has to come from the picture itself.
+      const shot = readScreenshot(await page.locator(`${TOOL} .qr-frame`).screenshot());
+      assert.equal(scan(shot)?.text, url, JSON.stringify(contextOptions));
+      // The corner of the picture inside the frame's border is light.
+      const inset = 3;
+      const p = (inset * shot.width + inset) * 4;
+      assert.ok(shot.rgba[p] > 200 && shot.rgba[p + 1] > 200 && shot.rgba[p + 2] > 200, 'the quiet zone is light');
+      assert.deepEqual(site.errors, []);
+    } finally {
+      await site.close();
+    }
+  }
+});
+
+test('a damaged saved field cannot stop the tool from opening', async () => {
+  const site = await open();
+  const { page } = site;
+  try {
+    await site.goto('qr-code');
+    for (const raw of ['{"fg":{"toString":1}}', '{"bg":{"valueOf":1,"toString":1},"type":"wifi"}', '{"type":"constructor","level":"__proto__","size":"1024"}']) {
+      await page.evaluate((value) => localStorage.setItem('benri:qr-code:options', value), raw);
+      await page.reload();
+      await page.waitForSelector(`${TOOL} > *`);
+      assert.equal(await page.locator(`${TOOL} [role="alert"]`).count(), 0, raw);
+      await chooseType(page, 'text');
+      await page.fill(field('text'), `opened with ${raw}`);
+      await waitForCode(page);
+      assert.equal(await page.inputValue(field('fg')), '#000000');
+      assert.equal(await page.inputValue(field('bg')), '#ffffff');
+    }
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('a tab left open in the background does not undo options chosen in another tab', async () => {
+  const site = await open();
+  const { page, context } = site;
+  try {
+    await site.goto('qr-code');
+    const other = await context.newPage();
+    await other.goto(`${site.url}?lang=en#/qr-code`);
+    await other.waitForSelector(`${TOOL} > *`);
+    await other.selectOption(field('level'), 'H');
+    await other.selectOption(field('size'), '2048');
+    await other.fill(field('fg'), '#0b2a6f');
+    await other.close();
+    // The first tab still shows its own options; changing one of them saves that one only.
+    await chooseType(page, 'wifi');
+    assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage.getItem('benri:qr-code:options'))), {
+      type: 'wifi',
+      size: 2048,
+      level: 'H',
+      margin: 4,
+      fg: '#0b2a6f',
+      bg: '#ffffff',
+    });
+    await page.selectOption(field('margin'), '2');
+    assert.equal(JSON.parse(await page.evaluate(() => localStorage.getItem('benri:qr-code:options'))).level, 'H');
+    // A reload shows what was saved last.
+    await page.reload();
+    await page.waitForSelector(`${TOOL} > *`);
+    assert.deepEqual([await page.inputValue(field('level')), await page.inputValue(field('size')), await page.inputValue(field('margin'))], ['H', '2048', '2']);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('leaving with the cursor in a box leaves nothing running behind', async () => {
+  const site = await open();
+  const { page } = site;
+  try {
+    await site.goto('qr-code');
+    await page.evaluate(() => {
+      window.qrBlobs = { made: 0, freed: 0 };
+      const make = URL.createObjectURL;
+      const free = URL.revokeObjectURL;
+      URL.createObjectURL = (blob) => {
+        window.qrBlobs.made += 1;
+        return make(blob);
+      };
+      URL.revokeObjectURL = (url) => {
+        window.qrBlobs.freed += 1;
+        return free(url);
+      };
+    });
+    for (const [type, name, value] of [
+      ['text', 'text', 'still typing'],
+      ['email', 'emailTo', 'half@typ'],
+    ]) {
+      await chooseType(page, type);
+      await page.fill(field(name), value);
+      await page.waitForTimeout(300);
+      const status = await page.evaluateHandle(() => document.querySelector('#tool-qr-code [role="status"].visually-hidden'));
+      // The box still has focus when the page is taken down (Chrome then sends it a blur).
+      await page.evaluate(() => {
+        location.hash = '#/';
+      });
+      await page.waitForSelector('#tool-tray a');
+      await page.waitForTimeout(1200);
+      const { made, freed } = await page.evaluate(() => window.qrBlobs);
+      assert.equal(made, freed, `${type}: every preview picture is released`);
+      assert.equal(await status.evaluate((el) => el.textContent), '', `${type}: nothing announced after leaving`);
+      await page.evaluate(() => {
+        location.hash = '#/qr-code';
+      });
+      await page.waitForSelector(`${TOOL} .qr-frame`);
+      assert.equal(await page.inputValue(field(name)), '', 'what was typed is forgotten');
+    }
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('a half-typed address is not called wrong out loud, and the mark survives a language change', async () => {
+  const site = await open();
+  const { page } = site;
+  try {
+    await site.goto('qr-code');
+    const status = `${TOOL} [role="status"].visually-hidden`;
+    await chooseType(page, 'email');
+    await page.waitForFunction((sel) => document.querySelector(sel).textContent.startsWith('Enter an email address'), status);
+    await page.fill(field('emailTo'), 'someone');
+    await page.waitForTimeout(1300);
+    assert.ok((await page.locator(status).textContent()).startsWith('Enter an email address'), 'nothing new is said while typing');
+    await page.locator(field('emailTo')).blur();
+    await page.waitForFunction((sel) => document.querySelector(sel).textContent.startsWith('This does not look like'), status);
+
+    await page.selectOption('#lang-select', 'de');
+    await page.waitForFunction(() => document.documentElement.lang === 'de' && document.querySelector('#tool-qr-code [data-field="emailTo"]'));
+    assert.equal(await page.inputValue(field('emailTo')), 'someone');
+    assert.equal(await page.getAttribute(field('emailTo'), 'aria-invalid'), 'true');
+    const errorId = (await page.getAttribute(field('emailTo'), 'aria-describedby')).split(' ').pop();
+    assert.ok((await page.locator(`#${errorId}`).innerText()).startsWith('Das sieht nicht nach einer E-Mail-Adresse aus'));
+    await page.waitForTimeout(1200);
+    assert.equal(await page.locator(status).textContent(), '', 'a language change is not announced');
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('the length offered for text that is too long fits the chosen level', async () => {
+  const site = await open();
+  const { page } = site;
+  try {
+    await site.goto('qr-code');
+    await page.selectOption(field('level'), 'H');
+    await page.fill(field('text'), 'a'.repeat(3000));
+    await waitForMessage(page, 'This is too long for a QR code. Shorten it to about 1,273 characters.');
+    await page.fill(field('text'), 'a'.repeat(1273));
+    await waitForCode(page);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('on phones no kind of code is left alone on a row, and enlarged text neither scrolls sideways nor is cut off', async () => {
+  const rowsOf = (page) =>
+    page.evaluate(() => {
+      const rows = {};
+      for (const label of document.querySelectorAll('#tool-qr-code .segmented__label')) {
+        const top = Math.round(label.getBoundingClientRect().top);
+        rows[top] = (rows[top] || 0) + 1;
+      }
+      return Object.values(rows);
+    });
+  for (const lang of ['de', 'fr', 'es', 'ko', 'ja', 'hi', 'ar']) {
+    for (const width of [320, 360, 390]) {
+      const site = await open({ lang, viewport: { width, height: 740 } });
+      try {
+        await site.goto('qr-code');
+        const rows = await rowsOf(site.page);
+        assert.ok(new Set(rows).size === 1, `${lang} at ${width}px: rows of ${rows.join(' + ')}`);
+        assert.ok((await sideways(site.page)) <= 0);
+        if (width === 320) {
+          await site.page.evaluate(() => {
+            document.documentElement.style.fontSize = '200%';
+          });
+          for (const type of TYPES) {
+            await chooseType(site.page, type);
+            assert.ok((await sideways(site.page)) <= 0, `${lang}/${type} with text at 200% scrolls sideways`);
+          }
+          await chooseType(site.page, 'text');
+          await site.page.fill(field('text'), 'x'.repeat(3000));
+          await waitForNoCode(site.page);
+          const clipped = await site.page.evaluate(() => {
+            const frame = document.querySelector('#tool-qr-code .qr-frame').getBoundingClientRect();
+            const text = document.querySelector('#tool-qr-code .qr-message').getBoundingClientRect();
+            return text.top < frame.top || text.bottom > frame.bottom || text.left < frame.left || text.right > frame.right;
+          });
+          assert.equal(clipped, false, `${lang}: the message is cut off by its frame`);
+          assert.ok((await rowsOf(site.page)).every((n) => n === 1), `${lang}: one kind per row with text at 200%`);
+        }
+        assert.deepEqual(site.errors, []);
+      } finally {
+        await site.close();
+      }
+    }
+  }
+});
+
+// ------------------------------------------- second review regressions ----
+
+test('the figure offered for content that is too long counts what was typed, and cutting to it gives a code', () => {
+  const cases = [
+    // A Japanese letter in an email link is nine characters (%E6%97%A5).
+    ['email', { emailTo: 'a@example.com', subject: 'Hi', body: '日本語のテキスト'.repeat(400) }, 'body'],
+    ['email', { emailTo: 'a@example.com', body: 'plain words '.repeat(400) }, 'body'],
+    ['sms', { smsNumber: '+1 212 555 0123', smsMessage: 'x'.repeat(8000) }, 'smsMessage'],
+    ['sms', { smsNumber: '+1 212 555 0123', smsMessage: 'X'.repeat(8000) }, 'smsMessage'], // alphanumeric mode
+    // Every semicolon in a Wi-Fi password is written as two characters.
+    ['wifi', { ssid: 'n', password: ';'.repeat(3000), security: 'WPA' }, 'password'],
+    ['wifi', { ssid: 'カフェ'.repeat(800), password: 'not used', security: 'nopass' }, 'ssid'],
+    ['contact', { given: 'Ана', family: 'Ivanova', org: 'Компания, ООО; '.repeat(300) }, 'org'],
+    ['text', { text: '😀a'.repeat(3000) }, 'text'],
+    ['text', { text: '7'.repeat(9000) }, 'text'],
+  ];
+  for (const [type, data, key] of cases) {
+    const chars = Array.from(data[key]);
+    for (const level of LEVELS) {
+      const label = `${type} ${key} at ${level}`;
+      assert.equal(encode(buildPayload(type, data).text, level).ok, false, `${label} is too long to begin with`);
+      const limit = typedLimit(type, data, level);
+      assert.ok(limit > 0 && limit < typedLength(type, data), label);
+      // Shorten the longest box by what is over: a code. One character more: none.
+      const over = typedLength(type, data) - limit;
+      const cut = (extra) => encode(buildPayload(type, { ...data, [key]: chars.slice(0, chars.length - over + extra).join('') }).text, level).ok;
+      assert.equal(cut(0), true, `${label}: shortening to ${limit} gives a code`);
+      assert.equal(cut(1), false, `${label}: ${limit} is the most that fits`);
+    }
+  }
+  // 400 × 8 Japanese letters in an email at M: far fewer than the 2,331 bytes a symbol holds.
+  assert.equal(typedLimit('email', cases[0][1], 'M'), 269);
+  assert.equal(typedLength('wifi', { ssid: 'ab', password: 'cd', security: 'nopass' }), 2);
+  assert.equal(typedLength('text', { text: '  日本  ' }), 2);
+  // A damaged kind or level is read as text at M, without throwing.
+  assert.equal(typedLimit('constructor', { text: 'x'.repeat(5000) }, '__proto__'), 2331);
+});
+
+test('downloads are compressed even where the browser has no CompressionStream', async () => {
+  // The hand-written deflate, read back by Node's own zlib.
+  let seed = 7;
+  const random = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32);
+  for (const length of [0, 1, 3, 258, 259, 65535, 65536, 70001]) {
+    for (const kind of ['random', 'runs', 'rows']) {
+      const raw = Uint8Array.from({ length }, (_, i) => (kind === 'random' ? (random() * 256) | 0 : kind === 'runs' ? (((i / 37) | 0) % 2) * 255 : (i % 129) * 7));
+      for (const distances of [[1], [1, 129], [1, 32768]]) {
+        assert.ok(Buffer.from(raw).equals(zlib.inflateSync(Buffer.from(zlibDeflate(raw, distances)))), `${kind} ${length} ${distances}`);
+      }
+    }
+  }
+  const saved = globalThis.CompressionStream;
+  try {
+    globalThis.CompressionStream = undefined; // Safari before 16.4
+    for (const [text, level, size, margin] of [
+      ['https://example.com', 'M', 2048, 4],
+      ['x'.repeat(2953), 'L', 2048, 8],
+      ['日本語'.repeat(100), 'H', 1024, 3],
+    ]) {
+      const qr = encode(text, level);
+      const options = { size, margin, fg: '#102030', bg: '#f0e0d0' };
+      const stored = readPng(toPng(qr, options));
+      const small = readPng(await toPngCompressed(qr, options));
+      assertCrisp(small, qr, size, margin);
+      assert.ok(small.bytes < stored.bytes / 5, `${small.bytes} bytes against ${stored.bytes} stored`);
+    }
+  } finally {
+    globalThis.CompressionStream = saved;
+  }
+});
+
+test('tool.css gives every logical offset a physical one first, for Safari before 14.1', async () => {
+  const css = await readFile(path.join(ROOT, 'tools/qr-code/tool.css'), 'utf8');
+  const blocks = css.replace(/\/\*[\s\S]*?\*\//g, '').match(/\{[^{}]*\}/g) || [];
+  for (const block of blocks) {
+    for (const m of block.matchAll(/inset-(block|inline)-(start|end)\s*:/g)) {
+      const physical = m[1] === 'block' ? (m[2] === 'start' ? 'top' : 'bottom') : null;
+      const before = block.slice(0, m.index);
+      if (physical) assert.match(before, new RegExp(`(^|[;{\\s])${physical}\\s*:`), `${m[0]} without ${physical} before it`);
+      else assert.match(before, /(^|[;{\s])(left|right)\s*:/, `${m[0]} without left or right before it`);
+    }
+  }
+});
+
+test('with storage blocked or full, a language switch keeps the kind, the options and the code', async () => {
+  for (const mode of ['blocked', 'full']) {
+    const site = await open();
+    const { page } = site;
+    try {
+      await site.context.addInitScript((m) => {
+        const fail = () => {
+          throw new DOMException('no storage', m === 'full' ? 'QuotaExceededError' : 'SecurityError');
+        };
+        Storage.prototype.setItem = fail;
+        if (m === 'blocked') Storage.prototype.getItem = fail;
+      }, mode);
+      await site.goto('qr-code');
+      await chooseType(page, 'wifi');
+      await page.fill(field('ssid'), 'Home');
+      await page.fill(field('password'), 'secret-password');
+      await page.selectOption(field('level'), 'H');
+      await page.selectOption(field('size'), '512');
+      await page.fill(field('fg'), '#1d3fd0');
+      const before = await waitForCode(page);
+      await page.selectOption('#lang-select', 'de');
+      await page.waitForFunction(() => document.documentElement.lang === 'de' && document.querySelector('#tool-qr-code .panel__title')?.textContent === 'Inhalt des Codes');
+      await waitForCode(page, before);
+      assert.ok(await page.locator(`${TOOL} .segmented__input[value="wifi"]`).isChecked(), mode);
+      assert.deepEqual(
+        [await page.inputValue(field('ssid')), await page.inputValue(field('level')), await page.inputValue(field('size')), await page.inputValue(field('fg'))],
+        ['Home', 'H', '512', '#1d3fd0'],
+        mode,
+      );
+      assertShows(await previewPixels(page), encode('WIFI:T:WPA;S:Home;P:secret-password;;', 'H'), 512, 4, mode);
+      assert.deepEqual(site.errors, []);
+    } finally {
+      await site.close();
+    }
+  }
+});
+
+test('a colour warning is said once when it appears, not on opening or on a language switch', async () => {
+  const site = await open();
+  const { page } = site;
+  const status = `${TOOL} [role="status"].visually-hidden`;
+  try {
+    await site.goto('');
+    await page.evaluate(() => localStorage.setItem('benri:qr-code:options', JSON.stringify({ fg: '#ffffff', bg: '#000000' })));
+    await site.goto('qr-code');
+    const warning = page.locator(`${TOOL} [data-qr="colour-warning"]`);
+    assert.ok((await warning.innerText()).startsWith('A light code on a dark background'));
+    // Only one live region in the tool, and the warning is not one.
+    assert.equal(await page.locator(`${TOOL} [role="status"], ${TOOL} [aria-live], ${TOOL} [role="alert"]`).count(), 1);
+    const id = await warning.getAttribute('id');
+    for (const name of ['fg', 'bg']) assert.equal(await page.getAttribute(field(name), 'aria-describedby'), id);
+    await page.fill(field('text'), 'hello');
+    await page.waitForFunction((sel) => document.querySelector(sel).textContent !== '', status);
+    assert.equal(await page.locator(status).textContent(), 'QR code updated. It scans as: Text.', 'the warning that was there on opening is not repeated');
+
+    await page.fill(field('fg'), '#000000');
+    await page.fill(field('bg'), '#ffffff');
+    await page.waitForFunction(() => document.querySelector('#tool-qr-code [data-qr="colour-warning"]').hidden);
+    assert.equal(await page.getAttribute(field('fg'), 'aria-describedby'), null);
+    await page.fill(field('bg'), '#222222');
+    await page.waitForFunction((sel) => document.querySelector(sel).textContent.includes('too alike'), status);
+    assert.equal(
+      await page.locator(status).textContent(),
+      'QR code updated. It scans as: Text. These two colours are too alike for cameras to tell apart. Make the code darker or the background lighter.',
+    );
+    await page.fill(field('text'), 'hello again');
+    await page.waitForFunction((sel) => document.querySelector(sel).textContent === 'QR code updated. It scans as: Text.', status);
+
+    await page.selectOption('#lang-select', 'ja');
+    await page.waitForFunction(() => document.documentElement.lang === 'ja' && document.querySelector('#tool-qr-code [data-qr="colour-warning"]'));
+    await page.waitForTimeout(1200);
+    assert.equal(await page.locator(status).textContent(), '', 'nothing is said on a language switch');
+    assert.ok(!(await page.locator(`${TOOL} [data-qr="colour-warning"]`).isHidden()));
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('the message for content too long counts what was typed into the form', async () => {
+  const site = await open();
+  const { page } = site;
+  try {
+    await site.goto('qr-code');
+    await chooseType(page, 'email');
+    const data = { emailTo: 'a@example.com', subject: '', body: '日本語のテキスト'.repeat(125) };
+    await page.fill(field('emailTo'), data.emailTo);
+    await page.fill(field('body'), data.body);
+    const limit = typedLimit('email', data, 'M');
+    assert.ok(limit < 1000);
+    await waitForMessage(page, `This is too long for a QR code. Shorten it to about ${limit} characters.`);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('with a margin under 4 the code on screen still has 4 squares of its own background around it', async () => {
+  for (const contextOptions of [{ colorScheme: 'dark' }, { colorScheme: 'dark', forcedColors: 'active' }, { colorScheme: 'light' }]) {
+    const site = await open({ colorScheme: contextOptions.colorScheme, contextOptions: { deviceScaleFactor: 1, ...contextOptions } });
+    const { page } = site;
+    const label = JSON.stringify(contextOptions);
+    try {
+      await site.goto('qr-code');
+      const url = 'https://example.com/scan-me';
+      await page.fill(field('text'), url);
+      let last = await waitForCode(page);
+      const qr = encode(url, 'M');
+      for (const margin of [0, 1, 3, 4]) {
+        if (margin !== 4) {
+          await page.selectOption(field('margin'), String(margin));
+          last = await waitForCode(page, last);
+        }
+        const frame = page.locator(`${TOOL} .qr-frame`);
+        const box = await frame.boundingBox();
+        const img = await page.locator(`${TOOL} .qr-image`).boundingBox();
+        const shot = readScreenshot(await frame.screenshot());
+        // Where the code's squares are on the screenshot.
+        const square = img.width / (qr.size + 2 * margin);
+        const left = img.x - box.x + margin * square;
+        const top = img.y - box.y + margin * square;
+        const light = (x, y) => {
+          const p = (Math.round(y) * shot.width + Math.round(x)) * 4;
+          return shot.rgba[p] > 200 && shot.rgba[p + 1] > 200 && shot.rgba[p + 2] > 200;
+        };
+        // Two and three and a half squares out from each side of the code, all the way along.
+        for (const out of [2, 3.5]) {
+          for (let i = -out; i <= qr.size + out; i += 0.5) {
+            const along = i * square;
+            for (const [x, y] of [
+              [left + along, top - out * square],
+              [left + along, top + (qr.size + out) * square],
+              [left - out * square, top + along],
+              [left + (qr.size + out) * square, top + along],
+            ]) {
+              if (!light(x, y)) assert.fail(`${label}, margin ${margin}: dark at ${out} squares out (${Math.round(x)}, ${Math.round(y)})`);
+            }
+          }
+        }
+        // And the code itself is there: its top-left finder is dark at the centre.
+        assert.ok(!light(left + 3.5 * square, top + 3.5 * square), `${label}, margin ${margin}: finder`);
+        if (zxingCpp) assert.equal(await scanZxing(shot), url, `${label}, margin ${margin}: ZXing`);
+        if (jsQR) assert.equal(scan(shot)?.text, url, `${label}, margin ${margin}: jsQR`);
+      }
+      // The downloads keep the margin that was chosen.
+      assertCrisp(readPng((await download(page, `${TOOL} [data-qr="png"]`)).bytes), qr, 1024, 3);
+      assert.deepEqual(site.errors, []);
+    } finally {
+      await site.close();
+    }
+  }
+});
+
+test('Clear puts the cursor in the first box as shown, family name first in Japanese', async () => {
+  const site = await open({ lang: 'ja' });
+  const { page } = site;
+  try {
+    await site.goto('qr-code');
+    await chooseType(page, 'contact');
+    await page.fill(field('family'), '山田');
+    await page.fill(field('given'), '太郎');
+    await waitForCode(page);
+    await page.locator(`${TOOL} .qr-layout > section:first-child .btn-row button`).click();
+    await waitForNoCode(page);
+    assert.equal(await page.evaluate(() => document.activeElement.dataset.field), 'family');
     assert.deepEqual(site.errors, []);
   } finally {
     await site.close();

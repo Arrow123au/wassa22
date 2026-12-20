@@ -662,6 +662,109 @@ test('nearestNamed finds the exact name, or the closest one', () => {
   assert.equal(nearestNamed([65, 105, 226]).name, 'royalblue');
 });
 
+test('conversions agree with a second implementation over a grid, the gamut edges and every grey', () => {
+  // Written here, not borrowed from the tool: HSL from the CSS Color 4 sample
+  // code, OKLab with Björn Ottosson's published linear-sRGB -> LMS matrix (the
+  // tool goes through XYZ with the CSS Color 4 matrices instead), luminance
+  // from WCAG 2.x.
+  const lin = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  const oklab = (rgb) => {
+    const [r, g, b] = rgb.map((v) => lin(v / 255));
+    const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+    const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+    const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+    return [0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s, 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s, 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s];
+  };
+  const hsl = (rgb) => {
+    const [r, g, b] = rgb.map((v) => v / 255);
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const d = max - min;
+    const light = (max + min) / 2;
+    let hue = NaN;
+    let sat = 0;
+    if (d !== 0) {
+      sat = light === 0 || light === 1 ? 0 : (max - light) / Math.min(light, 1 - light);
+      if (max === r) hue = (g - b) / d + (g < b ? 6 : 0);
+      else if (max === g) hue = (b - r) / d + 2;
+      else hue = (r - g) / d + 4;
+      hue *= 60;
+    }
+    return [hue, sat * 100, light * 100];
+  };
+  const luminance = (rgb) => 0.2126 * lin(rgb[0] / 255) + 0.7152 * lin(rgb[1] / 255) + 0.0722 * lin(rgb[2] / 255);
+  const turn = (a, b) => Math.abs(((a - b + 540) % 360) - 180);
+
+  const grid = [];
+  for (let r = 0; r <= 255; r += 15) for (let g = 0; g <= 255; g += 15) for (let b = 0; b <= 255; b += 15) grid.push([r, g, b]);
+  for (const a of [0, 255]) for (const c of [0, 255]) for (let v = 0; v < 256; v += 1) grid.push([a, c, v], [a, v, c], [v, a, c]);
+  for (let v = 0; v < 256; v += 1) grid.push([v, v, v]);
+  for (const rgb of grid) {
+    const label = toHex(rgb);
+    const [hue, sat, light] = hsl(rgb);
+    const tool = rgbToHsl(rgb);
+    near(tool[1], sat, 1e-9, `${label} saturation`);
+    near(tool[2], light, 1e-9, `${label} lightness`);
+    if (sat > 0) assert.ok(turn(tool[0], hue) < 1e-9, `${label} hue ${tool[0]} vs ${hue}`);
+    nearAll(rgbToOklab(rgb), oklab(rgb), 1e-6, `${label} OKLab`);
+    near(relativeLuminance(rgb), luminance(rgb), 1e-15, `${label} luminance`);
+    const ratio = (Math.max(luminance(rgb), 1) + 0.05) / (Math.min(luminance(rgb), 1) + 0.05);
+    near(contrastRatio(rgb, [255, 255, 255]), ratio, 1e-12, `${label} on white`);
+    if (rgb[0] === rgb[1] && rgb[1] === rgb[2]) {
+      assert.equal(rgbToHsl(rgb)[1], 0, `${label} grey has no saturation`);
+      assert.equal(rgbToHsv(rgb)[1], 0, `${label} grey has no HSV saturation`);
+      assert.ok(rgbToOklch(rgb)[1] < 1e-6, `${label} grey has no chroma`);
+    }
+  }
+});
+
+test('typed the way people type: decimal commas, other scripts, invisible marks, absurd and huge input', () => {
+  const as = (format, text) => {
+    const color = parseAs(format, text);
+    return color ? toHex(color.rgb, color.alpha) : null;
+  };
+  // A decimal comma means the same as a decimal point. These used to give a
+  // different color without a word: "229 76,5% 46%" was read as four values.
+  assert.equal(as('hsl', '229 76,5% 46%'), hexOf('hsl(229 76.5% 46%)'));
+  assert.equal(as('hsl', '229 76,5 46'), hexOf('hsl(229 76.5% 46%)'));
+  assert.equal(as('hsl', 'hsl(229,5 76% 46%)'), hexOf('hsl(229.5 76% 46%)'));
+  assert.equal(as('oklch', '0,45 0,22 266'), hexOf('oklch(0.45 0.22 266)'));
+  assert.equal(as('oklch', '0.45 0,22 266'), hexOf('oklch(0.45 0.22 266)'));
+  assert.equal(as('hsv', '200 50,5 50'), hexOf('hsv(200 50.5% 50%)'));
+  assert.equal(as('cmyk', '86,1 70 0 18'), hexOf('cmyk(86.1% 70% 0% 18%)'));
+  assert.equal(as('rgb', '29 63 208 / 0,5'), '#1d3fd080');
+  assert.equal(as('rgb', 'rgba(29, 63, 208, 0,5)'), '#1d3fd080');
+  assert.equal(as('hsl', '229, 76,5%, 46,5%'), hexOf('hsl(229 76.5% 46.5%)'));
+  // Where a comma could mean either, nothing is read: an error beats a wrong color.
+  assert.equal(as('hsl', '229, 76,5%, 46%'), null);
+  assert.equal(as('rgb', '10,20, 30, 1'), null);
+  // Commas between values work as before.
+  for (const text of ['29,63,208', '29, 63, 208', '29 , 63 , 208', '29,63, 208', 'rgb(29,63,208)']) assert.equal(as('rgb', text), '#1d3fd0', text);
+  assert.equal(as('rgb', 'rgba(29,63,208,.5)'), '#1d3fd080');
+  assert.equal(as('rgb', 'rgba(29,63,208,1)'), '#1d3fd0');
+  // Arabic-Indic and Persian digits with the Arabic decimal separator, full-width forms.
+  assert.equal(as('oklch', '٠٫٤٥ ٠٫٢٢ ٢٦٦'), hexOf('oklch(0.45 0.22 266)'));
+  assert.equal(as('oklch', '۰٫۴۵ ۰٫۲۲ ۲۶۶'), hexOf('oklch(0.45 0.22 266)'));
+  assert.equal(as('oklch', '０．４５ ０．２２ ２６６'), hexOf('oklch(0.45 0.22 266)'));
+  assert.equal(as('hsl', '٢٢٩ ٧٦٪ ٤٦٪'), '#1c3dce');
+  // A code copied out of a sentence brings invisible direction marks with it
+  // (from this tool's own Arabic page, too).
+  for (const text of ['\u2066#1d3fd0\u2069', '\u200e#1d3fd0', '#1d3fd0\u200f', '\ufeff#1d3fd0', '#1d3fd0\u200b', '\u061c#1d3fd0', '\u2066rgb(29\u00a063\u00a0208)\u2069']) {
+    assert.equal(hexOf(text), '#1d3fd0', JSON.stringify(text));
+  }
+  // An absurd chroma is still brought into sRGB at its hue, not turned grey.
+  const vivid = parseColor('oklch(0.6 1e308 140)');
+  assert.deepEqual(vivid.rgb.map(to8), parseColor('oklch(0.6 0.5 140)').rgb.map(to8));
+  assert.ok(rgbToOklch(vivid.rgb)[1] > 0.1, 'still vivid');
+  // Emoji and pasted pages are not colors, and are turned down at once.
+  for (const text of ['😀', '#😀😀😀', 'rgb(😀 1 2)', 'x'.repeat(10000), `${' ;'.repeat(5000)}x`, `${';'.repeat(20000)}x`]) {
+    const start = performance.now();
+    assert.equal(parseAs('hex', text), null);
+    assert.equal(parseAs('hsl', text), null);
+    assert.ok(performance.now() - start < 40, `${text.slice(0, 10)}… took ${performance.now() - start} ms`);
+  }
+});
+
 test('strings: ten languages, the same keys, nothing left in English', () => {
   const keys = Object.keys(strings.en);
   assert.ok(!keys.includes('comingSoon'));
@@ -924,7 +1027,7 @@ test('convert: a wrong value is flagged on its own box and the color stays', asy
 
     // Every box has its own message, with an example that really works.
     const expected = {
-      'main-hex': /^That is not a color this tool can read\. Try #1d3fd0, teal, or rgb\(29 63 208\)\.$/,
+      'main-hex': /^That is not a color this tool can read\. Try #1d3fd0, teal or rgb\(29 63 208\)\.$/,
       'main-hsv': /^HSV needs .* such as 229, 86%, 82%\.$/,
       'main-cmyk': /^CMYK needs four percentages, such as 86%, 70%, 0%, 18%\.$/,
       'main-oklch': /^OKLCH needs .* such as 0\.45 0\.22 266\.$/,
@@ -1187,7 +1290,7 @@ test('contrast: ratio, the four WCAG levels, swap and a suggested fix', async ()
     assert.equal(await page.inputValue(box('second-hex', 'contrast')), '#000000');
     assert.equal((await errorOf(page, box('second-hex', 'contrast'))).invalid, false);
 
-    await page.waitForFunction((sel) => /Contrast ratio: \d/.test(document.querySelector(sel).textContent), `${T} p.visually-hidden[role="status"]`);
+    await page.waitForFunction((sel) => /^Contrast ratio 1\.\d\d:1\. Fails AA for normal text\.$/.test(document.querySelector(sel).textContent), `${T} p.visually-hidden[role="status"]`);
     assert.doesNotMatch(await page.locator(T).innerText(), GARBAGE);
     assert.deepEqual(site.errors, []);
   } finally {
@@ -1447,6 +1550,269 @@ test('right-to-left and dark: sliders, swatches and codes still line up', async 
     assert.equal(await page.locator(`${T} .cc-preview__fill`).evaluate((el) => getComputedStyle(el).backgroundColor), 'rgb(255, 255, 255)');
     assert.equal(await text(page, out('ratio')), '4:1');
     assert.ok((await sideways(page)) <= 0);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+// ------------------------------------------------- regressions (review) ----
+
+/** The error message element that belongs to a box. */
+const errorFor = async (page, selector) => `#${await page.locator(selector).getAttribute('id')}-error`;
+
+/** How many lines an element's text runs over. */
+const linesOf = (page, selector) =>
+  page.locator(selector).evaluate((el) => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    return new Set([...range.getClientRects()].filter((r) => r.width > 0).map((r) => Math.round(r.top))).size;
+  });
+
+test('phones and text at 200 %: the HEX code stays in one piece and nothing scrolls sideways', async () => {
+  const site = await open({ viewport: { width: 320, height: 700 } });
+  const { page } = site;
+  try {
+    for (const [lang, zoom] of [...LANG_CODES.map((l) => [l, '100%']), ...LANG_CODES.map((l) => [l, '200%'])]) {
+      await page.goto('about:blank');
+      await site.goto(ID, { lang });
+      await page.evaluate((z) => {
+        document.documentElement.style.fontSize = z;
+      }, zoom);
+      // The longest code, beside a Copy button whose label is long in German or Hindi.
+      await page.fill(box('main-hex'), '#12345678');
+      await page.locator(box('main-hex')).blur();
+      assert.equal(await linesOf(page, out('hex')), 1, `${lang} ${zoom}: #12345678 broke over lines`);
+      assert.ok((await sideways(page)) <= 0, `${lang} ${zoom}: convert scrolls sideways`);
+      // The picker leaves the box beside it room to show a code.
+      const width = await page.locator(box('main-hex')).evaluate((el) => el.getBoundingClientRect().width);
+      assert.ok(width >= 120, `${lang} ${zoom}: the color box is only ${width} px wide`);
+      await showView(page, 'contrast');
+      await page.fill(box('main-hex', 'contrast'), '#777');
+      await page.fill(box('second-hex', 'contrast'), '#fff');
+      await page.click(`${T} [data-action="suggest"]`);
+      assert.ok((await sideways(page)) <= 0, `${lang} ${zoom}: contrast scrolls sideways`);
+      await showView(page, 'palette');
+      assert.ok((await sideways(page)) <= 0, `${lang} ${zoom}: palette scrolls sideways`);
+      await page.evaluate(() => localStorage.clear());
+    }
+    // The swatch is sized, not positioned with inset (Safari before 14.1 has no inset).
+    const { readFile } = await import('node:fs/promises');
+    const css = await readFile(new URL('../tools/color-converter/tool.css', import.meta.url), 'utf8');
+    assert.doesNotMatch(css, /(^|[\s;{])inset(-[a-z-]+)?\s*:/m);
+    assert.doesNotMatch(css, /(^|[\s;{])(left|right|margin-left|margin-right|padding-left|padding-right)\s*:/m);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+/** What a browser from 2020–21 lacks: unit and list formatting, replaceChildren. */
+function oldBrowser() {
+  delete Intl.ListFormat;
+  for (const proto of [Element.prototype, Document.prototype, DocumentFragment.prototype]) delete proto.replaceChildren;
+  const NumberFormat = Intl.NumberFormat;
+  Intl.NumberFormat = function (locales, options) {
+    if (options && (options.style === 'unit' || options.unit)) throw new RangeError('style: unit is not supported');
+    return new NumberFormat(locales, options);
+  };
+  Intl.NumberFormat.prototype = NumberFormat.prototype;
+  Intl.NumberFormat.supportedLocalesOf = NumberFormat.supportedLocalesOf;
+}
+
+test('an older browser: the hue is in degrees, not "229 degree", and messages keep their language', async () => {
+  const site = await open();
+  const { page } = site;
+  try {
+    await site.context.addInitScript(oldBrowser);
+    const lists = {
+      en: 'Try #1d3fd0, teal or rgb(29 63 208).',
+      ja: '#1d3fd0、teal、rgb(29 63 208) のように',
+      ar: 'جرّب #1d3fd0 أو teal أو rgb(29 63 208).',
+      de: 'Versuch es mit #1d3fd0, teal oder rgb(29 63 208).',
+    };
+    for (const lang of Object.keys(lists)) {
+      await page.goto('about:blank');
+      await site.goto(ID, { lang });
+      assert.equal(await page.locator(slider('hue')).getAttribute('aria-valuetext'), '229°', lang);
+      assert.equal(clean(await page.locator(`${T} .cc-slider__value >> nth=0`).innerText()), '229°', lang);
+      await page.fill(box('main-hex'), 'zzz');
+      await page.locator(box('main-hex')).blur();
+      assert.ok(clean(await page.locator(await errorFor(page, box('main-hex'))).innerText()).includes(lists[lang]), lang);
+      // Every view and button still works.
+      await page.fill(box('main-hsl'), '120 50 50');
+      await showView(page, 'contrast');
+      await page.click(`${T} [data-action="swap"]`);
+      await page.click(`${T} [data-action="suggest"]`);
+      assert.match(await text(page, out('suggestion')), /#ffffff.*#3d3d3d/);
+      await showView(page, 'palette');
+      assert.equal(await page.locator(`${T} .cc-chip`).count(), 17);
+      assert.doesNotMatch(await page.locator(T).innerText(), /degree|NaN|undefined/);
+      await page.evaluate(() => localStorage.clear());
+    }
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('a language switch keeps the exact color, the hue of a grey and what is half typed', async () => {
+  const site = await open();
+  const { page } = site;
+  const switchTo = async (lang) => {
+    await page.selectOption('#lang-select', lang);
+    await page.waitForFunction((l) => document.documentElement.lang.startsWith(l) && document.querySelector('#tool-color-converter [data-slider]'), lang);
+  };
+  try {
+    await site.goto(ID);
+    // A grey keeps the hue the slider was at (it used to come back as 0).
+    await page.fill(slider('hue'), '200');
+    await page.fill(slider('sat'), '0');
+    await switchTo('de');
+    assert.equal(await page.inputValue(slider('hue')), '200');
+    assert.equal(await page.inputValue(box('main-hsl')), 'hsl(200 0% 46.5%)');
+    await page.fill(slider('sat'), '50');
+    assert.equal(await page.inputValue(box('main-hsl')), 'hsl(200 50% 46.5%)');
+    // A typed color is not rounded to 8 bits on the way (41.7% came back as 41.8%).
+    await page.fill(box('main-hsl'), 'hsl(200.25 33.3% 41.7%)');
+    await page.locator(box('main-hsl')).blur();
+    const typed = await page.inputValue(box('main-hsl'));
+    assert.equal(typed, 'hsl(200.3 33.3% 41.7%)');
+    await switchTo('fr');
+    assert.equal(await page.inputValue(box('main-hsl')), typed);
+    // Half-typed text stays in its box, and a message stays, in the new language.
+    await page.fill(box('main-rgb'), '12, 34');
+    await page.fill(box('main-cmyk'), 'zzz');
+    await page.locator(box('main-cmyk')).blur();
+    await switchTo('ja');
+    assert.equal(await page.inputValue(box('main-rgb')), '12, 34');
+    assert.equal(await page.inputValue(box('main-cmyk')), 'zzz');
+    assert.equal((await errorOf(page, box('main-cmyk'))).invalid, true);
+    assert.match(clean((await errorOf(page, box('main-cmyk'))).text), /^CMYK は 4 つのパーセント値を/);
+    // A reload starts from what was saved (HEX codes only).
+    await page.reload();
+    await page.waitForSelector(`${T} > *`);
+    assert.equal(await page.inputValue(box('main-rgb')), 'rgb(71 118 142)'); // worked by hand: 70.9, 117.8, 141.7
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('storage that is full or blocked: the colors on screen survive a language switch', async () => {
+  const site = await open();
+  const { page } = site;
+  try {
+    await site.context.addInitScript(() => {
+      Storage.prototype.setItem = function () {
+        throw new DOMException('full', 'QuotaExceededError');
+      };
+    });
+    await site.goto(ID);
+    await page.fill(box('main-hex'), '#ff8000');
+    await showView(page, 'contrast');
+    await page.fill(box('second-hex', 'contrast'), '#102030');
+    await page.selectOption('#lang-select', 'ko');
+    await page.waitForFunction(() => document.documentElement.lang === 'ko' && document.querySelector('#tool-color-converter [data-view="contrast"]'));
+    assert.equal(await page.inputValue(box('main-hex', 'contrast')), '#ff8000');
+    assert.equal(await page.inputValue(box('second-hex', 'contrast')), '#102030');
+    assert.equal(await page.locator(`${T} [data-view="contrast"]`).isVisible(), true);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('two tabs: one never writes its older colors over the newer ones another saved', async () => {
+  const site = await open();
+  const { page: a, context } = site;
+  const saved = (page) => page.evaluate(() => JSON.parse(localStorage.getItem('benri:color-converter:state')));
+  try {
+    await site.goto(ID);
+    await a.fill(box('main-hex'), '#47768e');
+    const b = await context.newPage();
+    await b.goto(`${site.url}?lang=en#/${ID}`);
+    await b.waitForSelector(`${T} > *`);
+    await b.fill(box('main-hex'), '#ff0000');
+    await showView(b, 'contrast');
+    await b.fill(box('second-hex', 'contrast'), '#000000');
+    assert.deepEqual(await saved(b), { main: '#ff0000', second: '#000000', view: 'contrast' });
+    // The first tab, asleep meanwhile, changes only its view: the colors the
+    // other tab chose stay saved.
+    await a.bringToFront();
+    await showView(a, 'palette');
+    assert.deepEqual(await saved(a), { main: '#ff0000', second: '#000000', view: 'palette' });
+    // What it does change is saved, and only that.
+    await a.fill(box('main-hex', 'palette'), '#00ff00');
+    assert.deepEqual(await saved(a), { main: '#00ff00', second: '#000000', view: 'palette' });
+    await b.close();
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('screen readers: errors are said when they appear, in whole sentences, never on load', async () => {
+  const site = await open({ lang: 'fr' });
+  const { page } = site;
+  const live = `${T} > .stack > p.visually-hidden[role="status"]`;
+  const heard = () => page.locator(live).textContent();
+  try {
+    await site.goto(ID);
+    await page.waitForTimeout(1000);
+    assert.equal(await heard(), '', 'nothing on load');
+    // A wrong value: its message is said once typing pauses (it used to be silent).
+    await page.fill(box('main-rgb'), '255, 12');
+    await page.waitForFunction((sel) => document.querySelector(sel).textContent !== '', live);
+    assert.match(clean(await heard()), /^RGB demande trois nombres de 0 à 255, par exemple 29, 63, 208\.$/);
+    // A color: one sentence of the language, not "HEX: … RGB: …" glued in English order.
+    await page.fill(box('main-rgb'), '255, 12, 0');
+    await page.waitForFunction((sel) => document.querySelector(sel).textContent.startsWith('Couleur'), live);
+    assert.equal(clean(await heard()), 'Couleur #ff0c00, rgb(255 12 0).');
+    await showView(page, 'contrast');
+    await page.fill(box('main-hex', 'contrast'), '#777');
+    await page.waitForFunction((sel) => document.querySelector(sel).textContent.startsWith('Rapport'), live);
+    assert.equal(clean(await heard()), 'Rapport de contraste 4,48:1. Non conforme au niveau AA pour un texte normal.');
+    // Codes inside sentences are left-to-right monospace, like every other code.
+    await page.click(`${T} [data-action="suggest"]`);
+    const codes = await page.locator(`${out('suggestion')} .ltr.mono`).allInnerTexts();
+    assert.deepEqual(codes, ['#777777', '#767676']);
+    await page.fill(box('second-hex', 'contrast'), 'zzz');
+    await page.locator(box('second-hex', 'contrast')).blur();
+    assert.deepEqual(await page.locator(`${await errorFor(page, box('second-hex', 'contrast'))} .ltr.mono`).allInnerTexts(), ['#1d3fd0', 'teal', 'rgb(29 63 208)']);
+    // A language switch is not announced.
+    await page.selectOption('#lang-select', 'de');
+    await page.waitForFunction(() => document.documentElement.lang === 'de');
+    await page.waitForTimeout(1000);
+    assert.equal(await heard(), '');
+    // CMYK is said to be an estimate on the box itself.
+    await showView(page, 'convert');
+    const hint = await page.locator(box('main-cmyk')).evaluate((el) => el.getAttribute('aria-describedby').split(' ').map((id) => document.getElementById(id).textContent).join(' '));
+    assert.match(hint, /grober Näherungswert/);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('decimal commas typed into the boxes give the color meant, not another one', async () => {
+  const site = await open({ lang: 'de' });
+  const { page } = site;
+  try {
+    await site.goto(ID);
+    await page.fill(box('main-hsl'), '229 76,5% 46%');
+    assert.equal(await text(page, out('hex')), hexOf('hsl(229 76.5% 46%)'));
+    assert.equal(await page.inputValue(slider('alpha')), '100');
+    await page.fill(box('main-oklch'), '0,45 0,22 266');
+    assert.equal(await text(page, out('hex')), hexOf('oklch(0.45 0.22 266)'));
+    // Ambiguous: flagged, and the color stays.
+    await page.fill(box('main-hsl'), '229, 76,5%, 46%');
+    await page.locator(box('main-hsl')).blur();
+    assert.equal((await errorOf(page, box('main-hsl'))).invalid, true);
+    assert.equal(await text(page, out('hex')), hexOf('oklch(0.45 0.22 266)'));
+    // A see-through color pasted into the CMYK box keeps its own alpha.
+    await page.fill(box('main-cmyk'), 'rgb(255 0 0 / 0.5)');
+    assert.equal(await text(page, out('hex')), '#ff000080');
     assert.deepEqual(site.errors, []);
   } finally {
     await site.close();

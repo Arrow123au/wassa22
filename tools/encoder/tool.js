@@ -100,6 +100,24 @@ function graphemeSegmenter(locale) {
   return segmenters.get(locale);
 }
 
+// Without Intl.Segmenter (Safari before 14.1, Chrome before 87, Firefox before
+// 125) this comes close: a flag, or one code point with the accents, variation
+// selectors, skin tones and tags that go with it and whatever a zero width
+// joiner ties to it, so an emoji family is still one character, not seven.
+// Built on first use and inside try/catch, so an engine that cannot read it
+// counts code points instead of failing to load.
+let clusterPattern;
+function clusters() {
+  if (clusterPattern === undefined) {
+    try {
+      clusterPattern = new RegExp('[\\u{1f1e6}-\\u{1f1ff}]{2}|[^](?:[\\p{M}\\u200c\\ufe00-\\ufe0f\\u{1f3fb}-\\u{1f3ff}\\u{e0020}-\\u{e007f}]|\\u200d[^])*', 'gu');
+    } catch {
+      clusterPattern = null;
+    }
+  }
+  return clusterPattern;
+}
+
 // Characters that are always one character to a reader, whatever stands next
 // to them: tab, line feed, ASCII, Latin, Greek, Cyrillic, common punctuation,
 // kana, Chinese characters, Hangul syllables and full-width forms. None of
@@ -129,6 +147,7 @@ export function measure(text, locale = 'en') {
   if (!NOT_SIMPLE.test(source)) return { chars: length, bytes };
 
   const segmenter = graphemeSegmenter(locale);
+  const pattern = segmenter ? null : clusters();
   let chars = 0;
   let from = 0;
   while (from < length) {
@@ -141,7 +160,10 @@ export function measure(text, locale = 'en') {
     const piece = source.slice(from, to);
     if (!NOT_SIMPLE.test(piece)) chars += piece.length;
     else if (segmenter) for (const _ of segmenter.segment(piece)) chars += 1;
-    else for (const _ of piece) chars += 1;
+    else if (pattern) {
+      pattern.lastIndex = 0;
+      while (pattern.exec(piece)) chars += 1;
+    } else for (const _ of piece) chars += 1;
     from = to;
   }
   return { chars, bytes };
@@ -426,7 +448,9 @@ const HEX_SEPARATORS = new Set([0x2c, 0x3a, 0x3b, 0x2d, 0x5f, 0x2e]);
 /**
  * Hex to bytes. Digits are read in groups split by spaces, line breaks, commas,
  * colons, hyphens and "0x" or "\x" prefixes. A group needs an even number of
- * digits; a single digit standing on its own ("0x1, 0x2", "0:1b:2") is one byte.
+ * digits. A single digit is one byte after a prefix ("0x1, 0x2") and between
+ * colons, as in an address written short ("0:1b:2"); anywhere else it is
+ * explained as a digit too few ("48 65 6c 6c 6" was cut off, not 0x06).
  */
 export function hexToBytes(text) {
   const n = text.length;
@@ -438,6 +462,8 @@ export function hexToBytes(text) {
   let groups = 0;
   let prefixed = false;
   let bareSingle = -1; // where a one-digit group with no prefix started
+  let gap = 0; // since the last group: 0 nothing, 1 colons only, 2 anything else
+  let colonsOnly = true; // every gap between two groups so far was colons alone
 
   const endGroup = () => {
     if (count % 2 === 1) {
@@ -456,6 +482,7 @@ export function hexToBytes(text) {
     // "0x" and "\x" start a byte. "x" is never a digit, so this cannot be misread.
     if ((unit === 0x30 || unit === 0x5c) && (next === 0x78 || next === 0x58)) {
       endGroup();
+      gap = 2;
       prefixed = true;
       i += 1;
       continue;
@@ -464,11 +491,14 @@ export function hexToBytes(text) {
     if (value < 0) {
       if (isBlank(unit) || HEX_SEPARATORS.has(unit)) {
         endGroup();
+        gap = unit === 0x3a && gap !== 2 ? 1 : 2;
         continue;
       }
       throw new CodecError('errHexChar', { char: showChar(text, i), position: positionOf(text, i) });
     }
     if (count === 0) {
+      if (groups > 0 && gap === 2) colonsOnly = false;
+      gap = 0;
       groupAt = i;
       groups += 1;
     }
@@ -480,8 +510,9 @@ export function hexToBytes(text) {
     count += 1;
   }
   endGroup();
-  // One digit and nothing else is half a byte, not a byte.
-  if (groups === 1 && bareSingle >= 0) throw new CodecError('errHexOdd', { count: 1, position: positionOf(text, bareSingle) });
+  // One digit and nothing else is half a byte, not a byte; so is one digit
+  // among groups that are not split by colons alone.
+  if (bareSingle >= 0 && (groups === 1 || !colonsOnly)) throw new CodecError('errHexOdd', { count: 1, position: positionOf(text, bareSingle) });
   return out.slice(0, written);
 }
 
@@ -781,12 +812,6 @@ const OPTION_LABELS = {
 // and are dropped on leaving the tool.
 let memory = null;
 
-function formatBytes(count, fmt) {
-  if (count < 1000) return fmt.number(count, { style: 'unit', unit: 'byte', unitDisplay: 'long' });
-  if (count < 1e6) return fmt.number(count / 1000, { style: 'unit', unit: 'kilobyte', maximumFractionDigits: 1 });
-  return fmt.number(count / 1e6, { style: 'unit', unit: 'megabyte', maximumFractionDigits: 1 });
-}
-
 function readFile(file) {
   if (typeof file.arrayBuffer === 'function') return file.arrayBuffer();
   return new Promise((resolve, reject) => {
@@ -823,8 +848,14 @@ export function textDirection(...pieces) {
   return 'ltr';
 }
 
-/** The dir attribute for a box holding `text`: "auto", or a fixed direction for very long text. */
-export function dirFor(text) {
+/**
+ * The dir attribute for a box holding `text`: "auto", or a fixed direction for
+ * very long text. An empty box takes `empty`, the page's own direction: with
+ * dir="auto" it would be left-to-right, and an Arabic placeholder and caret
+ * would sit at the wrong end.
+ */
+export function dirFor(text, empty = 'auto') {
+  if (text === '') return empty;
   return text.length > AUTO_DIR_LIMIT ? textDirection(text) : 'auto';
 }
 
@@ -841,10 +872,28 @@ export default {
     // What Copy, Swap and Download act on: always the whole result.
     let current = { output: '', bytes: null, binary: false };
 
-    const save = () => store.set('options', opts);
+    // Another tab may have changed other settings since this one read them:
+    // write only what was changed here, on top of what is stored now.
+    const save = (keys) => {
+      const stored = sanitizeOptions(store.get('options', null));
+      for (const key of keys) stored[key] = opts[key];
+      store.set('options', stored);
+    };
     // On a phone the boxes start shorter, so the result is in view while typing.
     const rows = window.matchMedia('(max-width: 40rem)').matches ? '5' : '8';
     const view = () => (opts.format === 'hash' ? 'hash' : `${opts.format}/${opts.direction}`);
+    const boxDir = (text) => dirFor(text, ctx.dir);
+
+    // File sizes. Intl directly, not ctx.fmt: a browser without unit
+    // formatting (Safari before 14.1) gets "5 MB" in its own words rather than
+    // the English "5 megabyte".
+    const megabytes = (value) => {
+      try {
+        return new Intl.NumberFormat(ctx.locale, { style: 'unit', unit: 'megabyte', maximumFractionDigits: 1 }).format(value);
+      } catch {
+        return t('megabytes', { n: fmt.number(value, { maximumFractionDigits: 1 }) });
+      }
+    };
 
     // Numbers in the reader's format; quoted input kept in its own direction so
     // "%A" does not turn into "A%" inside an Arabic sentence.
@@ -876,7 +925,7 @@ export default {
         value: opts.format,
         onchange: (value) => {
           opts.format = value;
-          changed();
+          changed('format');
         },
       },
     );
@@ -893,7 +942,7 @@ export default {
         value: opts.direction,
         onchange: (value) => {
           opts.direction = value;
-          changed();
+          changed('direction');
         },
       },
     );
@@ -906,7 +955,7 @@ export default {
         value: opts.algorithm,
         onchange: (value) => {
           opts.algorithm = value;
-          changed();
+          changed('algorithm');
         },
       },
     );
@@ -918,7 +967,7 @@ export default {
     const input = h('textarea', {
       class: 'textarea',
       rows,
-      dir: dirFor(memory.input),
+      dir: boxDir(memory.input),
       spellcheck: 'false',
       autocapitalize: 'off',
       autocomplete: 'off',
@@ -968,10 +1017,12 @@ export default {
         dataset: { option: key },
         onchange: () => {
           opts[key] = box.checked;
-          changed();
+          changed(key);
         },
       });
-      const row = h('label', { class: 'check' }, box, h('span', null, t(OPTION_LABELS[key])));
+      // With the text enlarged a long word ("Großbuchstaben") can be wider than
+      // a phone: it then breaks rather than pushing the page sideways.
+      const row = h('label', { class: 'check' }, box, h('span', { style: { minInlineSize: '0', overflowWrap: 'anywhere' } }, t(OPTION_LABELS[key])));
       checks[key] = { row, box };
       return row;
     });
@@ -1004,7 +1055,7 @@ export default {
     const fileBtn = h('button', { type: 'button', class: 'btn', dataset: { action: 'file' }, onclick: () => picker.click() }, icon(ICONS.file, { size: 18 }), h('span', null, t('chooseFile')));
     // Dragging a file is a mouse thing; on a touch screen the hint would only be noise.
     const canDrag = window.matchMedia('(pointer: fine)').matches;
-    const dropHint = h('p', { class: 'note', dataset: { role: 'drop-hint' } }, t('dropHint', { limit: fmt.number(MAX_FILE_MEGABYTES, { style: 'unit', unit: 'megabyte' }) }));
+    const dropHint = h('p', { class: 'note', dataset: { role: 'drop-hint' } }, t('dropHint', { limit: megabytes(MAX_FILE_MEGABYTES) }));
 
     const inputPanel = h(
       'section',
@@ -1022,7 +1073,7 @@ export default {
       class: 'textarea',
       id: nextId('enc-output'),
       rows,
-      dir: 'auto',
+      dir: boxDir(''),
       readonly: true,
       spellcheck: 'false',
       placeholder: t('outputPlaceholder'),
@@ -1076,6 +1127,13 @@ export default {
 
     // ------------------------------------------------------- behaviour ----
 
+    // Code is shown in the monospace font, but a placeholder is a sentence in
+    // the reader's language: Arabic or Hindi in a monospace font is spaced out
+    // and hard to read, so the font changes only once there is code in the box.
+    function codeFont(box, code) {
+      box.classList.toggle('mono', code && box.value !== '');
+    }
+
     // Show the controls that belong to the current view, and name things for it.
     function sync() {
       const current_ = view();
@@ -1090,7 +1148,7 @@ export default {
 
       inputLabel.textContent = t(hash ? 'inputHash' : decoding ? 'inputDecode' : 'inputEncode');
       input.placeholder = t(decoding ? 'placeholderDecode' : 'placeholderEncode');
-      input.classList.toggle('mono', decoding);
+      codeFont(input, decoding);
       inputField.hidden = Boolean(file);
       fileField.hidden = !file;
       if (file) {
@@ -1116,13 +1174,55 @@ export default {
       if (!canTakeFile) fileError.hidden = true;
 
       output.hidden = hash;
-      output.classList.toggle('mono', !decoding);
+      codeFont(output, !decoding);
       hashBox.hidden = !hash;
       swapBtn.hidden = hash;
+      balanceSwitches();
     }
 
-    function changed() {
-      save();
+    // On a phone the six formats do not fit on one line. Left to themselves
+    // they wrap as 5 + 1, one choice alone on a row (Hindi at 390 px); when a
+    // switch wraps, every row gets the same number of choices (3 + 3) instead.
+    const SWITCH_GAP = '0.25rem'; // .segmented's gap in base.css
+    function balance(group) {
+      if (group.hidden) return;
+      const labels = Array.from(group.querySelectorAll('.segmented__label'));
+      const lineCount = () => new Set(labels.map((label) => label.offsetTop)).size;
+      for (const label of labels) label.style.flexBasis = '';
+      let lines = lineCount();
+      // A word too long for an even share pushes a choice down a line; then
+      // share out again over the extra line.
+      while (lines > 1 && lines < labels.length) {
+        const perLine = Math.ceil(labels.length / lines);
+        for (const label of labels) label.style.flexBasis = `calc((100% - ${perLine - 1} * ${SWITCH_GAP}) / ${perLine})`;
+        const now = lineCount();
+        if (now <= lines) return;
+        lines = now;
+      }
+    }
+    function balanceSwitches() {
+      if (!alive || !root.isConnected) return;
+      balance(formatPicker);
+      balance(algorithmPicker);
+    }
+    // Turning the phone or enlarging the text changes how the switches wrap.
+    const switchRow = h('div', { class: 'row' }, formatPicker, directionPicker, algorithmPicker);
+    let laidOutFor = '';
+    let balanceFrame = 0;
+    const resizeWatch =
+      typeof ResizeObserver === 'function'
+        ? new ResizeObserver(() => {
+            const room = `${switchRow.clientWidth} ${getComputedStyle(document.documentElement).fontSize}`;
+            if (room === laidOutFor) return;
+            laidOutFor = room;
+            // On the next frame, so the observer is not answering its own change.
+            cancelAnimationFrame(balanceFrame);
+            balanceFrame = requestAnimationFrame(balanceSwitches);
+          })
+        : null;
+
+    function changed(...keys) {
+      save(keys);
       sync();
       run();
     }
@@ -1137,8 +1237,9 @@ export default {
         hashValue.hidden = text === '';
         hashHint.hidden = text !== '';
       } else if (output.value !== visible) {
-        setDir(output, dirFor(visible));
+        setDir(output, boxDir(visible));
         output.value = visible;
+        codeFont(output, opts.direction !== 'decode');
       }
 
       outputLabel.textContent = hash ? t('outHash', { algorithm: opts.algorithm }) : binary ? t('outBytes') : t(opts.direction === 'decode' ? 'outDecoded' : 'outEncoded');
@@ -1226,13 +1327,16 @@ export default {
     // a long text has to be settled while the paste is still on its way in.
     let longDir = '';
     function settleInputDir() {
-      const dir = dirFor(input.value);
+      const value = input.value;
+      const dir = boxDir(value);
       setDir(input, dir);
-      if (dir !== 'auto') longDir = dir;
+      codeFont(input, view() !== 'hash' && opts.direction === 'decode');
+      if (value.length > AUTO_DIR_LIMIT) longDir = dir;
     }
     settleInputDir();
     input.addEventListener('beforeinput', (event) => {
-      if (input.getAttribute('dir') !== 'auto') return;
+      // A long text already has its fixed direction; an empty box has the page's.
+      if (input.getAttribute('dir') !== 'auto' && input.value !== '') return;
       const added = typeof event.data === 'string' ? event.data : '';
       const value = input.value;
       if (value.length + added.length > AUTO_DIR_LIMIT) {
@@ -1244,6 +1348,9 @@ export default {
     });
 
     function typed() {
+      // Kept at once, not when the conversion runs: a change of language in
+      // the pause before a long text is converted must not lose the last keys.
+      memory.input = input.value;
       settleInputDir();
       // Short text converts on every keystroke; a pasted megabyte waits for a pause.
       if (input.value.length <= INSTANT_LIMIT) run();
@@ -1277,12 +1384,12 @@ export default {
     function swap() {
       if (opts.format === 'hash' || current.output === '' || current.binary) return;
       memory.file = null;
-      setDir(input, dirFor(current.output));
+      setDir(input, boxDir(current.output));
       input.value = current.output;
       settleInputDir();
       opts.direction = opts.direction === 'decode' ? 'encode' : 'decode';
       choose(directionPicker, opts.direction);
-      changed();
+      changed('direction');
     }
 
     function download() {
@@ -1312,7 +1419,8 @@ export default {
     async function take(file) {
       fileError.hidden = true;
       if (file.size > MAX_FILE_BYTES) {
-        fileProblem(t('errFileTooBig', { size: formatBytes(file.size, fmt), limit: fmt.number(MAX_FILE_MEGABYTES, { style: 'unit', unit: 'megabyte' }) }));
+        // In decimal megabytes, so the size of any file refused is above 5 (5.2 at least).
+        fileProblem(t('errFileTooBig', { size: megabytes(file.size / 1e6), limit: megabytes(MAX_FILE_MEGABYTES) }));
         return;
       }
       let bytes;
@@ -1328,7 +1436,7 @@ export default {
       opts.direction = 'encode';
       choose(formatPicker, 'base64');
       choose(directionPicker, 'encode');
-      changed();
+      changed('format', 'direction');
     }
 
     // A file can be dropped on the input from any view; it switches to Base64.
@@ -1358,7 +1466,7 @@ export default {
       h(
         'div',
         { class: 'stack' },
-        h('div', { class: 'row' }, formatPicker, directionPicker, algorithmPicker),
+        switchRow,
         // Two columns at most: input beside result, options underneath. On a
         // phone the order is input, result, options, so the answer stays close.
         h('div', { class: 'tool-grid', style: { gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 26rem), 1fr))' } }, inputPanel, resultPanel, optionsPanel),
@@ -1367,11 +1475,14 @@ export default {
     );
     sync();
     run({ quiet: true });
+    if (resizeWatch) resizeWatch.observe(switchRow);
 
     return () => {
       alive = false;
       clearTimeout(timer);
       clearTimeout(announceTimer);
+      cancelAnimationFrame(balanceFrame);
+      if (resizeWatch) resizeWatch.disconnect();
       // A language change mounts the tool again at the same address; anything
       // else means the person has left, so forget what they typed.
       let here = '';

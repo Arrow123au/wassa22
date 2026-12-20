@@ -14,20 +14,22 @@
 /* ------------------------------------------------------------ the color ---- */
 
 [data-tool='color-converter'] .cc-swatch {
-  position: relative;
   block-size: clamp(6rem, 4rem + 12vw, 9rem);
   border: 1px solid var(--line-strong);
   border-radius: var(--radius);
   overflow: hidden;
 }
+/* Sized rather than positioned: Safari before 14.1 ignores inset, which left
+   the swatch empty there. */
 [data-tool='color-converter'] .cc-swatch__fill {
-  position: absolute;
-  inset: 0;
+  block-size: 100%;
 }
 
-/* The native picker, a text box and sometimes a copy button, in one line. */
+/* The native picker, a text box and sometimes a copy button, in one line,
+   or on two when there is not room for both (a phone with large text). */
 [data-tool='color-converter'] .cc-entry {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   gap: 0.5rem;
 }
@@ -35,15 +37,25 @@
   align-items: center;
 }
 [data-tool='color-converter'] .cc-entry > .input:not(.cc-picker) {
-  flex: 1 1 auto;
+  flex: 1 1 7rem;
   min-inline-size: 0;
   inline-size: auto;
 }
 [data-tool='color-converter'] .cc-entry > .btn {
   flex: none;
 }
+/* The big HEX code stays in one piece: where the Copy button leaves it too
+   little room, the button goes below it, and the code is fitted to its box
+   (nine monospace characters are about 5.6em wide) rather than broken. */
 [data-tool='color-converter'] .cc-grow {
-  flex: 1 1 auto;
+  flex: 1 1 9.5rem;
+  container-type: inline-size;
+}
+@supports (container-type: inline-size) {
+  [data-tool='color-converter'] .cc-grow > .result__value {
+    font-size: min(17cqi, clamp(1.625rem, 1.2rem + 2vw, 2.5rem));
+    white-space: nowrap;
+  }
 }
 [data-tool='color-converter'] .cc-picker {
   flex: none;
@@ -89,11 +101,16 @@
 }
 [data-tool='color-converter'] .cc-slider__head {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: 0.75rem;
+  gap: 0 0.75rem;
+}
+[data-tool='color-converter'] .cc-slider__head > .field__label {
+  min-inline-size: 0;
 }
 [data-tool='color-converter'] .cc-slider__value {
+  margin-inline-start: auto;
   font-size: var(--step--1);
   font-variant-numeric: tabular-nums;
   color: var(--ink-soft);
@@ -195,9 +212,10 @@
   display: inline-flex;
   align-items: center;
   gap: 0.375rem;
-  white-space: nowrap;
+  max-inline-size: 100%;
 }
 [data-tool='color-converter'] .cc-check__verdict .icon {
+  flex: none;
   align-self: center;
 }
 

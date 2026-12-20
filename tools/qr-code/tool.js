@@ -9,7 +9,7 @@
 // randomise canvas read-back to stop fingerprinting would otherwise hand
 // people a damaged image.
 
-import { h, field, select, segmented } from '../../assets/js/ui.js';
+import { h, field, select, segmented, nextId } from '../../assets/js/ui.js';
 import qrcodegen from './vendor/qrcodegen.js';
 
 const { QrCode, QrSegment } = qrcodegen;
@@ -228,6 +228,72 @@ export function buildPayload(type, data = {}, lang = 'en') {
   return { text, kind: kindOfText(text), notes };
 }
 
+/**
+ * How many characters the person typed into the boxes that make up the code
+ * (not the password of an open network, which is left out of it).
+ */
+export function typedLength(type, data = {}) {
+  if (!typedKeys(type, data)) return Array.from(wellFormed(data.text).trim()).length;
+  return typedKeys(type, data).reduce((n, key) => n + Array.from(wellFormed(data[key])).length, 0);
+}
+
+function typedKeys(type, data) {
+  if (type === 'wifi') return data.security === 'nopass' ? ['ssid'] : ['ssid', 'password'];
+  if (type === 'email') return ['emailTo', 'subject', 'body'];
+  if (type === 'phone') return ['phone'];
+  if (type === 'sms') return ['smsNumber', 'smsMessage'];
+  if (type === 'contact') return ['given', 'family', 'org', 'cPhone', 'cEmail', 'cUrl'];
+  return null; // text: the one box, trimmed
+}
+
+/** Whether `text` fits the largest symbol at `level`: the test `encode` makes first. */
+function fitsSymbol(text, level) {
+  const mode = segmentMode(text);
+  const length = mode === 'byte' ? new TextEncoder().encode(text).length : text.length;
+  return length <= CAPACITY[mode][level];
+}
+
+/**
+ * For content too long for a code: how many characters, counted as typed,
+ * do fit. The figure that `encode` gives counts the finished text, which can
+ * be far longer than what was typed (a Japanese letter in an email link is
+ * nine characters, %E6%97%A5; a semicolon in a Wi-Fi password is two). This
+ * cuts the longest box from its end until the code fits, so that shortening
+ * to the figure offered really does give a code.
+ */
+export function typedLimit(type, data = {}, level = 'M', lang = 'en') {
+  const lvl = LEVELS.includes(level) ? level : 'M';
+  const keys = typedKeys(type, data) || ['text'];
+  let key = keys[0];
+  let longest = -1;
+  for (const k of keys) {
+    const n = Array.from(wellFormed(data[k])).length;
+    if (n > longest) [key, longest] = [k, n];
+  }
+  const chars = Array.from(wellFormed(data[key]));
+  const fits = (n) => {
+    const payload = buildPayload(type, { ...data, [key]: chars.slice(0, n).join('') }, lang);
+    return !payload.text || fitsSymbol(payload.text, lvl);
+  };
+  const typed = typedLength(type, data);
+  if (!fits(0)) {
+    // The other boxes are too long by themselves: say roughly, from the share
+    // of the finished text that fits.
+    const text = wellFormed(buildPayload(type, data, lang).text);
+    const mode = segmentMode(text);
+    const length = mode === 'byte' ? new TextEncoder().encode(text).length : text.length;
+    return Math.max(1, Math.floor((CAPACITY[mode][lvl] * typed) / Math.max(1, length)));
+  }
+  let lo = 0;
+  let hi = chars.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (fits(mid)) lo = mid;
+    else hi = mid - 1;
+  }
+  return Math.max(1, typed - (chars.length - lo));
+}
+
 // ------------------------------------------------------------- encoding ----
 
 export const LEVELS = ['L', 'M', 'Q', 'H'];
@@ -270,12 +336,14 @@ export function encode(input, level = 'M') {
 
   const tooLong = () => {
     const chars = Array.from(text).length;
-    const max = CAPACITY[mode].L;
+    // The figure is for the level in use, so that shortening the text to it
+    // really does give a code without changing anything else.
+    const max = CAPACITY[mode][lvl];
     return {
       ok: false,
       reason: 'too-long',
       mode,
-      fitsLower: lvl !== 'L' && length <= max,
+      fitsLower: lvl !== 'L' && length <= CAPACITY[mode].L,
       maxChars: bytes ? Math.floor((max * chars) / length) : max,
     };
   };
@@ -306,7 +374,10 @@ export function encode(input, level = 'M') {
 // -------------------------------------------------------------- colours ----
 
 export function normalizeHex(value, fallback = '#000000') {
-  const s = String(value ?? '').trim().toLowerCase();
+  // Only a string can be a colour. Anything else (a damaged saved value such
+  // as {"toString":1}) would make String() throw.
+  if (typeof value !== 'string') return fallback;
+  const s = value.trim().toLowerCase();
   if (/^#[0-9a-f]{6}$/.test(s)) return s;
   if (/^#[0-9a-f]{3}$/.test(s)) return `#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}`;
   return fallback;
@@ -456,13 +527,90 @@ function zlibStore(raw) {
   return out;
 }
 
-async function zlibCompress(raw) {
-  if (typeof CompressionStream !== 'function' || typeof Response !== 'function') return zlibStore(raw);
+// Deflate with the fixed Huffman codes of RFC 1951, section 3.2.6, looking
+// for repeats only one byte back (runs of light or dark) and one scanline
+// back (every row of squares is drawn `scale` times over). For the pictures
+// made here that is nearly as small as a full compressor; it is used where
+// the browser has no CompressionStream (Safari before 16.4).
+const LENGTH_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+const LENGTH_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+const DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+const DIST_EXTRA = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+
+/** A valid zlib stream of `raw`, compressed. `distances`: how far back to look for repeats. */
+export function zlibDeflate(raw, distances = [1]) {
+  const out = [0x78, 0x01];
+  let acc = 0; // bits not yet written, least significant first
+  let bits = 0;
+  const put = (value, count) => {
+    acc |= value << bits;
+    bits += count;
+    while (bits >= 8) {
+      out.push(acc & 255);
+      acc >>>= 8;
+      bits -= 8;
+    }
+  };
+  // Huffman codes go out most significant bit first.
+  const code = (value, count) => {
+    let reversed = 0;
+    for (let i = 0; i < count; i += 1) reversed |= ((value >> i) & 1) << (count - 1 - i);
+    put(reversed, count);
+  };
+  const symbol = (s) => {
+    if (s < 144) code(0x30 + s, 8);
+    else if (s < 256) code(0x190 + s - 144, 9);
+    else if (s < 280) code(s - 256, 7);
+    else code(0xc0 + s - 280, 8);
+  };
+  const lastIndex = (table, value) => {
+    let i = table.length - 1;
+    while (table[i] > value) i -= 1;
+    return i;
+  };
+  put(1, 1); // the last block
+  put(1, 2); // fixed Huffman codes
+  const n = raw.length;
+  for (let i = 0; i < n; ) {
+    let best = 0;
+    let bestDistance = 0;
+    for (const d of distances) {
+      if (d > i || d > 32768) continue;
+      let length = 0;
+      while (length < 258 && i + length < n && raw[i + length] === raw[i + length - d]) length += 1;
+      if (length > best) {
+        best = length;
+        bestDistance = d;
+      }
+    }
+    if (best >= 3) {
+      const l = lastIndex(LENGTH_BASE, best);
+      symbol(257 + l);
+      put(best - LENGTH_BASE[l], LENGTH_EXTRA[l]);
+      const d = lastIndex(DIST_BASE, bestDistance);
+      code(d, 5);
+      put(bestDistance - DIST_BASE[d], DIST_EXTRA[d]);
+      i += best;
+    } else {
+      symbol(raw[i]);
+      i += 1;
+    }
+  }
+  symbol(256); // end of block
+  if (bits) out.push(acc & 255);
+  const sum = adler32(raw);
+  out.push(sum >>> 24, (sum >>> 16) & 255, (sum >>> 8) & 255, sum & 255);
+  return Uint8Array.from(out);
+}
+
+async function zlibCompress(raw, stride) {
+  const fallback = () => zlibDeflate(raw, [1, stride]);
+  if (typeof CompressionStream !== 'function' || typeof Response !== 'function') return fallback();
   try {
     const stream = new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate'));
     return new Uint8Array(await new Response(stream).arrayBuffer());
   } catch {
-    return zlibStore(raw);
+    return fallback();
   }
 }
 
@@ -507,7 +655,7 @@ export function toPng(qr, options = {}) {
 /** The same picture as a small file: compressed where the browser can. Used for downloads. */
 export async function toPngCompressed(qr, options = {}) {
   const { side, data } = scanlines(qr, options);
-  return pngFile(side, await zlibCompress(data), options.fg, options.bg);
+  return pngFile(side, await zlibCompress(data, 1 + Math.ceil(side / 8)), options.fg, options.bg);
 }
 
 // ------------------------------------------------------------------ UI ----
@@ -544,14 +692,22 @@ const TYPE_FIELDS = {
 // What the person typed lives here, in this tab's memory, so that it survives
 // a change of language. It is never written to storage (it may hold a Wi-Fi
 // password or someone's contact details) and is dropped on leaving the tool.
+// The fields already left once (whose mistakes are pointed out) go with it,
+// and so do the options this tab shows: when storage is blocked or full they
+// would otherwise fall back to the defaults (back to "Text or link", with the
+// Wi-Fi code just made gone from the screen).
 let memory = null;
+let memoryTouched = null;
+let memoryOptions = null;
 
 const DENSE_VERSION = 20;
+const QUIET = 4; // squares of blank border a scanner expects (ISO/IEC 18004)
 const PERCENT = { L: 0.07, M: 0.15, Q: 0.25, H: 0.3 };
 const FAMILY_NAME_FIRST = new Set(['ja', 'zh', 'ko']);
 
-function readOptions(store) {
-  const saved = store.get('options', null) || {};
+export function readOptions(store) {
+  const raw = store.get('options', null);
+  const saved = raw && typeof raw === 'object' ? raw : {};
   return {
     type: TYPES.includes(saved.type) ? saved.type : DEFAULTS.type,
     size: SIZES.includes(saved.size) ? saved.size : DEFAULTS.size,
@@ -569,31 +725,51 @@ export default {
     const CSS = new URL('./tool.css', import.meta.url).href;
     if (!document.querySelector(`link[href="${CSS}"]`)) document.head.append(h('link', { rel: 'stylesheet', href: CSS }));
 
-    const opts = readOptions(ctx.store);
-    if (!memory) memory = blankContent();
+    if (!memory) {
+      memory = blankContent();
+      memoryTouched = new Set();
+      memoryOptions = null;
+    }
+    // Changed in place from here on, so the memory always holds what is shown.
+    const opts = memoryOptions || readOptions(ctx.store);
+    memoryOptions = opts;
     const data = memory;
-    const touched = new Set();
+    const touched = memoryTouched;
     const parts = {}; // per input: { control, hintId, note, error }
     let current = null; // the code on screen: { qr, kind }
     let previewUrl = null;
     let typingTimer;
     let announceTimer;
+    let lastSpoken = '';
+    let lastWarning = '';
+    // Set by the cleanup. Taking the page down while a box has focus makes
+    // Chrome send that box a blur; nothing may be drawn or timed after that.
+    let disposed = false;
 
-    const saveOptions = () => ctx.store.set('options', { ...opts });
+    // Only the options this tab changed are written, over whatever is saved
+    // now: a tab left open in the background must not undo choices made since
+    // in another tab.
+    const saveOptions = (...keys) => {
+      const latest = readOptions(ctx.store);
+      for (const key of keys) latest[key] = opts[key];
+      ctx.store.set('options', latest);
+    };
 
     // ---- content form ----
 
     function wire(key, control, event = 'input') {
       control.addEventListener(event, () => {
+        if (disposed) return;
         data[key] = control.type === 'checkbox' ? control.checked : control.value;
         if (event === 'input') scheduleUpdate();
         else update();
       });
       // Complaints about a half-typed address wait until the person moves on.
       control.addEventListener('blur', () => {
+        if (disposed) return;
         if (String(data[key]).trim() && !touched.has(key)) {
           touched.add(key);
-          update();
+          update({ announce: 'changed' });
         }
       });
     }
@@ -700,8 +876,9 @@ export default {
       {
         value: opts.type,
         onchange: (type) => {
+          if (disposed) return;
           opts.type = type;
-          saveOptions();
+          saveOptions('type');
           showType();
           update();
         },
@@ -722,7 +899,10 @@ export default {
             else parts[key].control.value = '';
           }
           update();
-          parts[TYPE_FIELDS[opts.type][0]].control.focus();
+          // The first box as it is shown: in Japanese, Chinese and Korean the
+          // family name comes before the given name.
+          const first = groups[opts.type].querySelector('input:not([type="checkbox"]), textarea');
+          if (first) first.focus();
         },
       },
       tc('clear'),
@@ -732,7 +912,8 @@ export default {
       'section',
       { class: 'panel stack' },
       h('h2', { class: 'panel__title' }, t('contentTitle')),
-      typeControl,
+      // The wrapper is what tool.css measures to lay the six kinds out in even rows.
+      h('div', { class: 'qr-types' }, typeControl),
       TYPES.map((type) => groups[type]),
       h('div', { class: 'btn-row' }, clearBtn),
       h('p', { class: 'note' }, t('privacyNote')),
@@ -741,8 +922,13 @@ export default {
     // ---- result ----
 
     const preview = h('img', { class: 'qr-image', alt: '', hidden: true, draggable: 'true' });
+    // The picture sits on a sheet of its own background colour. With a margin
+    // under 4 squares the sheet tops the blank border up to 4 on screen, so
+    // that the code can still be scanned from a dark page; a dashed line then
+    // shows where the file ends.
+    const sheet = h('div', { class: 'qr-sheet', hidden: true }, preview);
     const message = h('p', { class: 'qr-message note' });
-    const frame = h('div', { class: 'qr-frame', dataset: { state: 'empty' } }, preview, message);
+    const frame = h('div', { class: 'qr-frame', dataset: { state: 'empty' } }, sheet, message);
     const kindValue = h('p', { class: 'result__value result__value--small', dataset: { qr: 'kind' } });
     // Kept in the layout while there is no code, so nothing below it jumps.
     const kindBlock = h('div', { class: 'result' }, h('p', { class: 'result__label' }, t('scansAs')), kindValue);
@@ -799,10 +985,16 @@ export default {
             dataset: { qr: 'copy' },
             onclick: async () => {
               if (!current) return;
+              const blob = pngBlob();
               try {
-                // The promise goes in unresolved: Safari only allows the write
-                // while it can still see the tap that asked for it.
-                await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob() })]);
+                try {
+                  // The promise goes in unresolved: Safari only allows the write
+                  // while it can still see the tap that asked for it.
+                  await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+                } catch {
+                  // Chrome before version 98 takes only a finished Blob.
+                  await navigator.clipboard.write([new ClipboardItem({ 'image/png': await blob })]);
+                }
                 ctx.toast(t('imageCopied'));
               } catch {
                 ctx.toast(t('copyImageFailed'));
@@ -834,7 +1026,7 @@ export default {
         dataset: { field: 'size' },
         onchange: (value) => {
           opts.size = Number(value);
-          optionChanged();
+          optionChanged('size');
         },
       },
     );
@@ -845,7 +1037,7 @@ export default {
         dataset: { field: 'margin' },
         onchange: (value) => {
           opts.margin = Number(value);
-          optionChanged();
+          optionChanged('margin');
         },
       },
     );
@@ -856,7 +1048,7 @@ export default {
         dataset: { field: 'level' },
         onchange: (value) => {
           opts.level = value;
-          optionChanged();
+          optionChanged('level');
         },
       },
     );
@@ -864,21 +1056,28 @@ export default {
     function colourInput(key) {
       const input = h('input', { type: 'color', class: 'input', value: opts[key], dataset: { field: key } });
       input.addEventListener('input', () => {
+        if (disposed) return;
         opts[key] = normalizeHex(input.value, DEFAULTS[key]);
         scheduleUpdate();
       });
       input.addEventListener('change', () => {
+        if (disposed) return;
         opts[key] = normalizeHex(input.value, DEFAULTS[key]);
-        optionChanged();
+        optionChanged(key);
       });
       return input;
     }
     const fgInput = colourInput('fg');
     const bgInput = colourInput('bg');
-    const colourWarning = h('p', { class: 'error', role: 'status', hidden: true, dataset: { qr: 'colour-warning' } });
+    // Not a live region of its own: that would be read out on every opening
+    // and language change while saved colours are poor. The summary below
+    // says it once when it appears or changes, and both colour boxes point
+    // to it.
+    const colourWarning = h('p', { class: 'error', id: nextId('qr-colour'), hidden: true, dataset: { qr: 'colour-warning' } });
 
-    function optionChanged() {
-      saveOptions();
+    function optionChanged(...keys) {
+      if (disposed) return;
+      saveOptions(...keys);
       update();
     }
 
@@ -894,7 +1093,7 @@ export default {
           levelSelect.value = opts.level;
           fgInput.value = opts.fg;
           bgInput.value = opts.bg;
-          optionChanged();
+          optionChanged('size', 'level', 'margin', 'fg', 'bg');
         },
       },
       t('resetOptions'),
@@ -919,9 +1118,26 @@ export default {
       if (previewUrl) preview.src = previewUrl;
       else preview.removeAttribute('src');
       preview.hidden = !blob;
+      sheet.hidden = !blob;
     }
 
+    /** On screen the blank border is never under QUIET squares (see `sheet`). */
+    function frameCode(qr) {
+      const extra = Math.max(0, QUIET - opts.margin);
+      // Padding in percent is a share of the sheet's width: `extra` squares of
+      // a picture that is qr.size + 2 × margin squares wide.
+      sheet.style.padding = extra ? `${(100 * extra) / (qr.size + 2 * (opts.margin + extra))}%` : '';
+      sheet.style.backgroundColor = opts.bg;
+      sheet.dataset.topUp = extra ? 'true' : 'false';
+    }
+
+    /**
+     * Redraw everything from the form. `announce`: true to read the outcome
+     * out once typing pauses, false not to (opening, a language change), or
+     * 'changed' to read it out only if it differs from what was last read.
+     */
     function update({ announce = true } = {}) {
+      if (disposed) return;
       clearTimeout(typingTimer);
       const payload = buildPayload(opts.type, data, ctx.lang);
 
@@ -934,8 +1150,13 @@ export default {
       clearBtn.disabled = !TYPE_FIELDS[opts.type].some((key) => (key === 'hidden' ? data.hidden : data[key] !== ''));
 
       const problem = colourProblem(opts.fg, opts.bg);
-      colourWarning.textContent = problem === 'low' ? t('warnLowContrast') : problem === 'inverted' ? t('warnInverted') : '';
-      colourWarning.hidden = !problem;
+      const warning = problem === 'low' ? t('warnLowContrast') : problem === 'inverted' ? t('warnInverted') : '';
+      colourWarning.textContent = warning;
+      colourWarning.hidden = !warning;
+      for (const input of [fgInput, bgInput]) {
+        if (warning) input.setAttribute('aria-describedby', colourWarning.id);
+        else input.removeAttribute('aria-describedby');
+      }
 
       const qr = payload.text ? encode(payload.text, opts.level) : null;
       let spoken;
@@ -943,6 +1164,7 @@ export default {
         const kind = t(`kind_${payload.kind}`);
         current = { qr, kind: payload.kind };
         setPreview(new Blob([toPng(qr, drawOptions())], { type: 'image/png' }));
+        frameCode(qr);
         preview.alt = t('previewAlt', { kind });
         message.hidden = true;
         message.textContent = '';
@@ -954,7 +1176,7 @@ export default {
         current = null;
         setPreview(null);
         if (qr) {
-          spoken = qr.fitsLower ? t('tooLongLevel') : t('tooLong', { max: fmt.number(qr.maxChars) });
+          spoken = qr.fitsLower ? t('tooLongLevel') : t('tooLong', { max: fmt.number(typedLimit(opts.type, data, opts.level, ctx.lang)) });
           frame.dataset.state = 'error';
         } else {
           spoken = t(payload.prompt);
@@ -969,16 +1191,27 @@ export default {
       kindBlock.style.visibility = current ? '' : 'hidden';
       for (const btn of actionButtons) btn.disabled = !current;
 
-      // One summary for screen readers once the typing has paused.
+      // One summary for screen readers once the typing has paused. An address
+      // still being typed is not called wrong out loud: that waits, as the
+      // mark on the field does, until the person moves on.
       clearTimeout(announceTimer);
-      if (announce) {
+      // A colour warning is said once, after the summary, when it appears or changes.
+      const premature = !qr && payload.invalid && !touched.has(payload.field);
+      const said = warning && warning !== lastWarning ? `${spoken} ${warning}` : spoken;
+      if (!announce) {
+        lastSpoken = spoken;
+        lastWarning = warning;
+      } else if (!premature && !(announce === 'changed' && spoken === lastSpoken && warning === lastWarning)) {
         announceTimer = setTimeout(() => {
-          status.textContent = spoken;
+          status.textContent = said;
+          lastSpoken = spoken;
+          lastWarning = warning;
         }, 900);
       }
     }
 
     function scheduleUpdate() {
+      if (disposed) return;
       clearTimeout(typingTimer);
       typingTimer = setTimeout(() => update(), 120);
     }
@@ -988,9 +1221,11 @@ export default {
     update({ announce: false });
 
     return () => {
+      disposed = true;
       clearTimeout(typingTimer);
       clearTimeout(announceTimer);
       if (previewUrl) URL.revokeObjectURL(previewUrl);
+      previewUrl = null;
       // A language change mounts the tool again at the same address; anything
       // else means the person has left, so forget what they typed.
       let here = '';
@@ -999,7 +1234,11 @@ export default {
       } catch {
         /* a malformed address is not this tool */
       }
-      if (!/^#\/?qr-code(?:[/?]|$)/.test(here)) memory = null;
+      if (!/^#\/?qr-code(?:[/?]|$)/.test(here)) {
+        memory = null;
+        memoryTouched = null;
+        memoryOptions = null;
+      }
     };
   },
 };

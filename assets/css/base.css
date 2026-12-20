@@ -329,7 +329,11 @@ main {
   letter-spacing: 0;
   line-height: 1.35;
 }
-:lang(ja) .home-intro__title {
+:lang(ja) .home-intro__title,
+:lang(ja) .segmented__label,
+:lang(ja) .btn {
+  /* Japanese has no spaces: break between phrases, not inside a word
+     ("テキスト・リ/ンク"). Browsers without auto-phrase break as before. */
   word-break: auto-phrase;
 }
 /* Korean is broken between words, never inside one. Set on the root so that

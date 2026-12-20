@@ -23,8 +23,52 @@
 @media (min-width: 54rem) and (min-height: 46rem) {
   [data-tool='qr-code'] .qr-result {
     position: sticky;
+    top: 5.5rem; /* Safari before 14.1 ignores inset-*: without this it would not stick */
     inset-block-start: 5.5rem;
   }
+}
+
+/* The six kinds of code: in one row where they fit (34 rem in Arabic, the
+   longest), otherwise in even rows (3 + 3, 2 + 2 + 2, or one per row with the
+   text enlarged) so that no choice is left alone on a row. A column is at
+   most a third of the width, so there are never four or five; at least
+   5.5 rem, which holds the longest single word (“Téléphone”). */
+[data-tool='qr-code'] .qr-types {
+  container-type: inline-size;
+}
+@container (max-width: 35rem) {
+  [data-tool='qr-code'] .qr-types .segmented {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, max(5.5rem, calc((100% - 0.75rem) / 3))), 1fr));
+    inline-size: auto;
+  }
+  [data-tool='qr-code'] .qr-types .segmented__label {
+    padding-inline: 0.5rem;
+  }
+}
+/* Browsers without container queries (before 2023): the same on phones. */
+@supports not (container-type: inline-size) {
+  @media (max-width: 40rem) {
+    [data-tool='qr-code'] .qr-types .segmented {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, max(5.5rem, calc((100% - 0.75rem) / 3))), 1fr));
+      inline-size: auto;
+    }
+    [data-tool='qr-code'] .qr-types .segmented__label {
+      padding-inline: 0.5rem;
+    }
+  }
+}
+
+/* A button whose one long word is wider than the panel (only with the text
+   size doubled on a small phone: "herunterladen") may shrink and break the
+   word rather than push the page sideways. At ordinary sizes this changes
+   nothing. */
+[data-tool='qr-code'] .btn-row > .btn {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
+  padding-inline: min(1rem, 5vw); /* 1rem at ordinary sizes */
 }
 
 /* Two fields side by side whose hints differ in length: line up the labels. */
@@ -47,19 +91,35 @@
   background: var(--sunken);
   overflow: hidden;
 }
+/* Without a code the frame holds a message, which must never be cut off: the
+   frame stays square while the message fits and grows taller when it does
+   not (enlarged text). */
 [data-tool='qr-code'] .qr-frame[data-state='empty'],
 [data-tool='qr-code'] .qr-frame[data-state='error'] {
   border-style: dashed;
   border-color: var(--line-strong);
-  padding: 1.25rem;
+  padding: min(1.25rem, 4vw);
+  overflow: visible;
+}
+/* The code on a sheet of its own background colour (set from script, as the
+   person chose it), which tops the blank border up to 4 squares on screen.
+   Forced colours must not repaint it: a camera needs the code's own colours. */
+[data-tool='qr-code'] .qr-sheet {
+  inline-size: 100%;
+  forced-color-adjust: none;
 }
 [data-tool='qr-code'] .qr-image {
   display: block;
   inline-size: 100%;
-  block-size: 100%;
+  block-size: auto;
+}
+/* Where the downloaded file ends, when the screen shows more border than it has. */
+[data-tool='qr-code'] .qr-sheet[data-top-up='true'] .qr-image {
+  outline: 1px dashed var(--line-strong);
 }
 [data-tool='qr-code'] .qr-message {
-  max-inline-size: 16rem;
+  min-inline-size: 0;
+  max-inline-size: min(100%, 16rem);
   text-align: center;
 }
 

@@ -5,7 +5,7 @@
 // functions, exported so the tests can check them in Node; the DOM code lives
 // in mount().
 
-import { h, segmented, copyButton, debounce, nextId, icon, clear } from '../../assets/js/ui.js';
+import { h, segmented, copyButton, nextId, icon, clear } from '../../assets/js/ui.js';
 
 // ------------------------------------------------------ CSS named colors ----
 // The 148 names from CSS Color 4 (CSS named-color table).
@@ -224,7 +224,9 @@ export function oklchToRgb([lightness, chroma, hue]) {
   let rgb = at(C);
   if (!fits(rgb)) {
     let lo = 0;
-    let hi = C;
+    // No sRGB color has a chroma near 0.5, so the search can start there: from
+    // an absurd chroma (1e308) forty halvings would never get down to the gamut.
+    let hi = Math.min(C, 0.5);
     for (let i = 0; i < 40; i += 1) {
       const mid = (lo + hi) / 2;
       if (fits(at(mid))) lo = mid;
@@ -261,11 +263,24 @@ const asciiDigit = (ch) => {
   return String(code - DIGIT_ZEROS.find((zero) => code >= zero && code <= zero + 9));
 };
 
+// Invisible marks that come along when a code is copied out of a sentence,
+// above all on a right-to-left page: direction marks and isolates, zero-width
+// spaces and joiners, the byte-order mark, a soft hyphen.
+const INVISIBLE = /[\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
+// Far longer than any color anyone types; read as "not a color" at once,
+// rather than spending time tidying a pasted page.
+const TOO_LONG = 1000;
+
 /** Lower-case, half-width, ASCII digits, no wrapping quotes, `color:` or `;`. */
 function tidy(input) {
-  return String(input == null ? '' : input)
+  const text = String(input == null ? '' : input)
+    .replace(INVISIBLE, '')
+    .trim();
+  if (text.length > TOO_LONG) return '';
+  return text
     .normalize('NFKC') // full-width ＃１ｄ３ｆｄ０ from a Japanese keyboard
     .replace(LOCAL_DIGITS, asciiDigit)
+    .replace(/\u066b/g, '.') // Arabic decimal separator: ٠٫٥
     .replace(/[\u060c\u3001]/g, ',')
     .replace(/\u066a/g, '%')
     .replace(/[\u2212\u2013]/g, '-')
@@ -342,12 +357,37 @@ FUNCTIONS.set('rgba', FUNCTIONS.get('rgb'));
 FUNCTIONS.set('hsla', FUNCTIONS.get('hsl'));
 FUNCTIONS.set('hsb', FUNCTIONS.get('hsv'));
 
+/**
+ * The values inside the brackets, apart by spaces or by commas. Half the world
+ * writes one and a half as "1,5", so a comma between two digits is read as a
+ * decimal comma when the values are otherwise apart by spaces alone
+ * ("0,45 0,22 266", "229 76,5% 46%"). Where the commas could mean either
+ * ("229, 76,5%, 46%" is also four values), nothing is read, rather than a
+ * different color being shown without a word.
+ */
+function splitValues(text, count) {
+  const fits = (parts) => parts.length === count || parts.length === count + 1;
+  const split = (s) => s.trim().split(/\s*,\s*|\s+/);
+  const plain = split(text);
+  if (/\d,\d/.test(text)) {
+    const decimal = text.replace(/(\d),(?=\d)/g, '$1.');
+    const parts = split(decimal);
+    if (fits(parts)) {
+      if (!decimal.includes(',')) return parts;
+      return fits(plain) ? null : parts;
+    }
+  }
+  return plain;
+}
+
 function parseFunction(name, body) {
   const halves = body.split('/');
   if (halves.length > 2) return null;
-  const parts = halves[0].trim().split(/\s*,\s*|\s+/);
-  let alphaText = halves.length === 2 ? halves[1].trim() : null;
   const count = name.endsWith('cmyk') ? 4 : 3;
+  const parts = splitValues(halves[0], count);
+  if (!parts) return null;
+  // "/ 0,5": the alpha on its own can only be one number.
+  let alphaText = halves.length === 2 ? halves[1].trim().replace(/^([+-]?\d*),(?=\d+%?$)/, '$1.') : null;
   // rgba(1, 2, 3, 0.5): the old way of writing alpha.
   if (alphaText === null && parts.length === count + 1) alphaText = parts.pop();
   if (parts.length !== count) return null;
@@ -664,22 +704,30 @@ const VIEW_LABELS = { convert: 'viewConvert', contrast: 'viewContrast', palette:
 const DEFAULT_MAIN = '#1d3fd0';
 const DEFAULT_SECOND = '#ffffff';
 
-// What a wrong entry is answered with: the message key and a value that works.
+// What a wrong entry is answered with: the message key and values that work.
 const EXAMPLES = {
-  hex: ['errAny', null],
-  rgb: ['errRgb', '29, 63, 208'],
-  hsl: ['errHsl', '229, 76%, 46%'],
-  hsv: ['errHsv', '229, 86%, 82%'],
-  cmyk: ['errCmyk', '86%, 70%, 0%, 18%'],
-  oklch: ['errOklch', '0.45 0.22 266'],
+  hex: ['errAny', { hex: '#1d3fd0', name: 'teal', css: 'rgb(29 63 208)' }],
+  rgb: ['errRgb', { example: '29, 63, 208' }],
+  hsl: ['errHsl', { example: '229, 76%, 46%' }],
+  hsv: ['errHsv', { example: '229, 86%, 82%' }],
+  cmyk: ['errCmyk', { example: '86%, 70%, 0%, 18%' }],
+  oklch: ['errOklch', { example: '0.45 0.22 266' }],
 };
+
+const STATE_FIELDS = ['main', 'second', 'view'];
+
+// What this tab last showed, kept in memory for the next mount: a language
+// switch builds the tool again, and the colors must come back exactly as they
+// were (a grey keeps the hue it was given, 41.7% stays 41.7%), with anything
+// half typed still in its box. Storage only holds HEX codes.
+let memory = null;
 
 const ICON_CHECK = 'm5 12.500 4.500 4.500L19 7.500';
 const ICON_CROSS = ['M6.500 6.500l11 11', 'M17.500 6.500l-11 11'];
 const ICON_SWAP = ['M7.500 4v16', 'm3.500 16 4 4 4-4', 'M16.500 20V4', 'm12.500 8 4-4 4 4'];
 
-// Keeps a code in one piece and reading left to right inside a sentence in any
-// language: no line break in the middle, no reordering in Arabic.
+// Keeps a figure such as "4.5:1" in one piece and reading left to right inside
+// a sentence in any language: no line break in the middle, no reordering in Arabic.
 const isolate = (text) => `\u2066${text.replace(/ /g, '\u00a0')}\u2069`;
 
 // For el.style: the comma form every browser has always understood.
@@ -698,27 +746,55 @@ export default {
 
     // ---- state ----
 
-    const saved = ctx.store.get('state', null) || {};
-    const restore = (value, fallback) => (typeof value === 'string' && parseColor(value)) || parseColor(fallback);
-    const state = {
-      main: restore(saved.main, DEFAULT_MAIN),
-      second: restore(saved.second, DEFAULT_SECOND),
-      view: VIEWS.includes(saved.view) ? saved.view : 'convert',
+    // The saved state as an object of strings; anything damaged is left out.
+    const readSaved = () => {
+      const value = ctx.store.get('state', null);
+      const out = {};
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return out;
+      for (const key of STATE_FIELDS) {
+        const field = value[key];
+        if (typeof field !== 'string') continue;
+        if (key === 'view' ? VIEWS.includes(field) : parseColor(field)) out[key] = field;
+      }
+      return out;
     };
-    const save = () =>
-      ctx.store.set('state', {
-        main: toHex(state.main.rgb, state.main.alpha),
-        second: toHex(state.second.rgb, state.second.alpha),
-        view: state.view,
-      });
+    const saved = readSaved();
+    // Nothing has been saved over it since this tab last looked: what was on
+    // screen, at full precision. Storage that is full or blocked changes
+    // nothing either, so the colors on screen are not lost to it.
+    const kept = memory && typeof memory === 'object' ? memory : null;
+    const unchanged = (key) => Boolean(kept) && kept.seen[key] === saved[key];
+    const restore = (key, fallback) => (unchanged(key) ? kept[key] : parseColor(saved[key] || fallback));
+    const state = {
+      main: restore('main', DEFAULT_MAIN),
+      second: restore('second', DEFAULT_SECOND),
+      view: unchanged('view') ? kept.view : saved.view || 'convert',
+    };
+    // What this tab last read from storage (or wrote and read back).
+    let seen = saved;
+
+    const current = (key) => (key === 'view' ? state.view : toHex(state[key].rgb, state[key].alpha));
+    /**
+     * Writes only what changed here. Another tab may have saved a newer color
+     * since this one was opened; that is kept, never written over with the
+     * older picture this tab still has of it.
+     */
+    function save(changed) {
+      const now = readSaved();
+      const next = {};
+      for (const key of STATE_FIELDS) next[key] = changed.includes(key) || !now[key] ? current(key) : now[key];
+      ctx.store.set('state', next);
+      seen = readSaved();
+    }
 
     const controls = []; // everything that shows a color and can change it: { el, sync() }
+    const drafts = []; // the text boxes, to keep what is half typed in them for the next mount
     const timers = new Set();
     let undoColor = null;
 
-    function setColor(which, color, source, { keepMessage = false } = {}) {
+    function setColor(which, color, source, { keepMessage = false, also = [] } = {}) {
       state[which] = color;
-      save();
+      save([which, ...also]);
       if (!keepMessage) clearSuggestion();
       for (const control of controls) if (control.el !== source) control.sync();
       paint();
@@ -726,8 +802,44 @@ export default {
     }
 
     const percent = (value) => fmt.number(value / 100, { style: 'percent', maximumFractionDigits: 0 });
-    const degrees = (value) => fmt.number(value, { style: 'unit', unit: 'degree', unitDisplay: 'narrow', maximumFractionDigits: 0 });
+    // Browsers before 2021 cannot format units; ctx.fmt would then write the
+    // English "229 degree" in every language. The degree sign is the same everywhere.
+    let degreeFormat = null;
+    try {
+      degreeFormat = new Intl.NumberFormat(ctx.locale, { style: 'unit', unit: 'degree', unitDisplay: 'narrow', maximumFractionDigits: 0 });
+    } catch {
+      degreeFormat = null;
+    }
+    const degrees = (value) => (degreeFormat ? degreeFormat.format(value) : `${fmt.number(value, { maximumFractionDigits: 0 })}°`);
     const ratioText = (value) => t('ratioValue', { ratio: fmt.number(value, { maximumFractionDigits: 2 }) });
+
+    // ---- screen readers ----
+
+    // One short line, said once things settle. Every change cancels the line
+    // still waiting, so nothing is read out after it has stopped being true,
+    // and leaving the tool cancels it too.
+    const live = h('p', { class: 'visually-hidden', role: 'status' });
+    let liveTimer = 0;
+    function say(text, delay) {
+      clearTimeout(liveTimer);
+      timers.delete(liveTimer);
+      liveTimer = setTimeout(() => {
+        live.textContent = typeof text === 'function' ? text() : text;
+      }, delay);
+      timers.add(liveTimer);
+    }
+
+    /**
+     * A translated sentence with codes in it: each {placeholder} becomes a
+     * left-to-right, monospace code, wherever the language puts it.
+     */
+    function sentence(key, codes) {
+      const marks = {};
+      for (const name of Object.keys(codes)) marks[name] = `\u0000${name}\u0000`;
+      return t(key, marks)
+        .split('\u0000')
+        .map((piece, i) => (i % 2 ? h('span', { class: 'ltr mono cc-code' }, codes[piece]) : piece));
+    }
 
     // ---- text boxes ----
 
@@ -735,12 +847,6 @@ export default {
       const list = ids.filter(Boolean);
       if (list.length) input.setAttribute('aria-describedby', list.join(' '));
       else input.removeAttribute('aria-describedby');
-    }
-
-    function errorMessage(format) {
-      const [key, example] = EXAMPLES[format];
-      const sample = example ? isolate(example) : fmt.list(['#1d3fd0', 'teal', 'rgb(29 63 208)'].map(isolate), { type: 'disjunction' });
-      return t(key, { example: sample });
     }
 
     /** A text box bound to one color in one notation. */
@@ -759,15 +865,23 @@ export default {
       const error = h('p', { class: 'error', id: `${input.id}-error`, hidden: true });
       let timer = 0;
 
-      function show({ wrong = false, mapped = false } = {}) {
+      function show({ wrong = false, mapped = false, quiet = false } = {}) {
         clearTimeout(timer);
         timers.delete(timer);
+        const appears = wrong && error.hidden;
         error.hidden = !wrong;
-        error.textContent = wrong ? errorMessage(format) : '';
+        clear(error);
+        if (wrong) {
+          const [key, codes] = EXAMPLES[format];
+          error.append(...sentence(key, codes));
+        }
         note.hidden = !mapped;
         if (wrong) input.setAttribute('aria-invalid', 'true');
         else input.removeAttribute('aria-invalid');
         describe(input, [hintId, mapped && note.id, wrong && error.id]);
+        // The field says it is wrong only when it has focus; the message is
+        // also said once, when it first appears.
+        if (appears && !quiet) say(error.textContent, 100);
       }
 
       const read = () => parseAs(format, input.value);
@@ -783,8 +897,9 @@ export default {
         }
         const color = read();
         if (color) {
-          // CMYK has no alpha of its own, so the color keeps the one it had.
-          if (format === 'cmyk') color.alpha = state[which].alpha;
+          // CMYK has no alpha of its own, so the color keeps the one it had,
+          // unless what was pasted in carries one (rgb(… / 0.5)).
+          if (format === 'cmyk' && color.alpha === 1) color.alpha = state[which].alpha;
           show({ mapped: Boolean(color.mapped) });
           setColor(which, color, input);
         } else {
@@ -813,6 +928,17 @@ export default {
         sync() {
           show();
           write();
+        },
+      });
+      drafts.push({
+        key: `${which}-${format}-${drafts.filter((d) => d.which === which && d.format === format).length}`,
+        which,
+        format,
+        // Text that is not simply the color written out: half typed, wrong, or typed another way.
+        take: () => (input.value !== formatColor(format, state[which]) ? { text: input.value, wrong: !error.hidden, mapped: !note.hidden } : null),
+        put(draft) {
+          input.value = draft.text;
+          show({ wrong: draft.wrong, mapped: draft.mapped, quiet: true });
         },
       });
       return { input, note, error };
@@ -855,14 +981,17 @@ export default {
       );
     }
 
-    function notationRow(format) {
-      const { input, note, error } = colorInput('main', format, null);
+    function notationRow(format, hint) {
+      const hintId = hint ? nextId('cc-hint') : null;
+      const { input, note, error } = colorInput('main', format, hintId);
+      if (hintId) input.setAttribute('aria-describedby', hintId);
       return h(
         'div',
         { class: 'field cc-format' },
         h('label', { class: 'field__label', for: input.id }, t(format)),
         input,
         copyButton(() => formatColor(format, state.main), { label: t('copyItem', { item: t(format) }), compact: true }),
+        hint ? h('p', { class: 'field__hint', id: hintId }, hint) : null,
         note,
         error,
       );
@@ -948,7 +1077,8 @@ export default {
         'div',
         { class: 'panel stack cc-formats' },
         h('h2', { class: 'panel__title' }, t('formatsTitle')),
-        FORMATS.filter((format) => format !== 'hex').map(notationRow),
+        // CMYK is labelled as an estimate right where it is read.
+        FORMATS.filter((format) => format !== 'hex').map((format) => notationRow(format, format === 'cmyk' ? t('cmykNote') : null)),
         h(
           'div',
           { class: 'field', role: 'group', 'aria-labelledby': nameLabel.id },
@@ -960,7 +1090,6 @@ export default {
             copyButton(() => nameOut.textContent, { label: t('copyItem', { item: t('exactName') }), compact: true }),
           ),
         ),
-        h('p', { class: 'note' }, t('cmykNote')),
       ),
     );
 
@@ -1014,10 +1143,7 @@ export default {
       setColor('main', next, null, { keepMessage: true });
       undoColor = before;
       undoButton.hidden = false;
-      suggestMessage.textContent = t('suggestDone', {
-        from: isolate(toHex(before.rgb, before.alpha)),
-        to: isolate(toHex(next.rgb, next.alpha)),
-      });
+      suggestMessage.append(...sentence('suggestDone', { from: toHex(before.rgb, before.alpha), to: toHex(next.rgb, next.alpha) }));
     });
     undoButton.addEventListener('click', () => {
       if (undoColor) setColor('main', undoColor, null);
@@ -1033,7 +1159,7 @@ export default {
         onclick: () => {
           const { main, second } = state;
           state.second = main;
-          setColor('main', second, null);
+          setColor('main', second, null, { also: ['second'] });
         },
       },
       icon(ICON_SWAP, { size: 18 }),
@@ -1125,7 +1251,6 @@ export default {
     // ---- painting ----
 
     const views = { convert: convertView, contrast: contrastView, palette: paletteView };
-    const live = h('p', { class: 'visually-hidden', role: 'status' });
 
     function paint() {
       const { main, second } = state;
@@ -1168,16 +1293,17 @@ export default {
       for (const key of Object.keys(harmonyChips)) partners[key].forEach((hex, i) => harmonyChips[key].list[i].set(hex));
     }
 
-    // Screen readers hear one short line once the changes settle.
-    const announce = debounce(() => {
-      const { main, second } = state;
-      if (state.view === 'contrast') {
-        const ratio = contrastOf(main, second);
-        live.textContent = `${t('ratioLabel')}: ${ratioText(roundRatio(ratio))}. ${t('aaNormal')}: ${t(ratio >= 4.5 ? 'pass' : 'fail')}.`;
-      } else {
-        live.textContent = `${t('hex')}: ${toHex(main.rgb, main.alpha)}. ${t('rgb')}: ${formatColor('rgb', main)}.`;
-      }
-    }, 800);
+    // Screen readers hear one short sentence once the changes settle, worded
+    // as a whole in each language, about what is true when it is said.
+    const announce = () =>
+      say(() => {
+        const { main, second } = state;
+        if (state.view === 'contrast') {
+          const ratio = contrastOf(main, second);
+          return t(ratio >= 4.5 ? 'liveContrastPass' : 'liveContrastFail', { ratio: ratioText(roundRatio(ratio)) });
+        }
+        return t('liveColor', { hex: toHex(main.rgb, main.alpha), rgb: formatColor('rgb', main) });
+      }, 800);
 
     function showView(view) {
       state.view = view;
@@ -1195,7 +1321,7 @@ export default {
             value: state.view,
             onchange: (view) => {
               showView(view);
-              save();
+              save(['view']);
             },
           },
         ),
@@ -1209,6 +1335,13 @@ export default {
     showView(state.view);
     for (const control of controls) control.sync();
     paint();
+    // Text that was half typed (or typed its own way) before a language switch.
+    if (kept && Array.isArray(kept.drafts)) {
+      for (const { key, draft } of kept.drafts) {
+        const box = drafts.find((d) => d.key === key);
+        if (box && unchanged(box.which)) box.put(draft);
+      }
+    }
 
     let unmounted = false;
     return () => {
@@ -1216,6 +1349,13 @@ export default {
       unmounted = true;
       for (const timer of timers) clearTimeout(timer);
       timers.clear();
+      memory = {
+        seen,
+        main: state.main,
+        second: state.second,
+        view: state.view,
+        drafts: drafts.map((d) => ({ key: d.key, draft: d.take() })).filter((d) => d.draft),
+      };
     };
   },
 };

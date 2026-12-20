@@ -624,6 +624,10 @@ test('Hex: the decoder reads the forms people actually paste', () => {
   sameBytes(hexToBytes('0:1b:2'), [0, 0x1b, 2]);
   sameBytes(hexToBytes('0x7'), [7]);
   sameBytes(hexToBytes('480x65'), [0x48, 0x65]);
+  sameBytes(hexToBytes('1:2:3'), [1, 2, 3]);
+  sameBytes(hexToBytes('  0:1b:2\n'), [0, 0x1b, 2]);
+  sameBytes(hexToBytes('0x1,0x2'), [1, 2]);
+  sameBytes(hexToBytes('\\x9'), [9]);
 
   assert.equal(convert('e6 97 a5 e6 9c ac e8 aa 9e', { format: 'hex', direction: 'decode' }).output, '\u65e5\u672c\u8a9e');
   assert.equal(convert('F09F91A8E2808DF09F91A9E2808DF09F91A7E2808DF09F91A6', { format: 'hex', direction: 'decode' }).output, FAMILY);
@@ -643,6 +647,14 @@ test('Hex: an odd number of digits or a wrong character is explained', () => {
   fails(() => hexToBytes('4'), 'errHexOdd', { count: 1, position: 1 });
   fails(() => hexToBytes(' 4 '), 'errHexOdd', { count: 1, position: 2 });
   fails(() => hexToBytes('0x486'), 'errHexOdd', { count: 3, position: 3 });
+  // A lone digit among spaced or comma-separated bytes is a digit too few, not
+  // a byte: "48 65 6c 6c 6" was cut off, and must not quietly end in 0x06.
+  fails(() => hexToBytes('48 65 6c 6c 6'), 'errHexOdd', { count: 1, position: 13 });
+  fails(() => hexToBytes('48 65 9'), 'errHexOdd', { count: 1, position: 7 });
+  fails(() => hexToBytes('4 5'), 'errHexOdd', { count: 1, position: 1 });
+  fails(() => hexToBytes('48,6'), 'errHexOdd', { count: 1, position: 4 });
+  fails(() => hexToBytes('48:6 6c'), 'errHexOdd', { count: 1, position: 4 });
+  fails(() => convert('48 65 6c 6c 6', { format: 'hex', direction: 'decode' }), 'errHexOdd', { count: 1, position: 13 });
 
   fails(() => hexToBytes('48 6g'), 'errHexChar', { char: 'g', position: 5 });
   fails(() => hexToBytes('xyz'), 'errHexChar', { char: 'x', position: 1 });
@@ -934,6 +946,33 @@ test('the characters counted without Intl.Segmenter really are one character eac
   for (const cp of [0x0d, 0x0301, 0x200d, 0xfe0f, 0x3099, 0xff9e, 0x0903, 0x094d, 0x0e31, 0x1100, 0x1160, 0x0600, 0xd800, 0x20e3]) assert.equal(simple(cp), false, `U+${cp.toString(16)}`);
 });
 
+test('without Intl.Segmenter (older browsers) an emoji family, a flag or an accented letter is still one character', () => {
+  const real = Object.getOwnPropertyDescriptor(Intl, 'Segmenter');
+  delete Intl.Segmenter;
+  try {
+    const cases = [
+      [FAMILY, 1],
+      ['\u{1F1EF}\u{1F1F5}', 1],
+      ['\u{1F1EF}\u{1F1F5}\u{1F1EF}', 2],
+      ['\u{1F44D}\u{1F3FD}', 1],
+      ['\u2764\ufe0f', 1],
+      ['1\ufe0f\u20e3', 1],
+      ['\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}', 1], // the flag of England
+      ['cafe\u0301', 4],
+      ['a\r\nb', 3],
+      [GRIN + GRIN, 2],
+      ['\u0645\u0631\u062d\u0628\u0627', 5],
+      ['\ud800x', 2],
+      [FAMILY.repeat(1000), 1000],
+      [`abc${FAMILY}`.repeat(500), 2000],
+    ];
+    for (const [text, chars] of cases) assert.equal(measure(text, 'en').chars, chars, JSON.stringify(text.slice(0, 20)));
+  } finally {
+    Object.defineProperty(Intl, 'Segmenter', real);
+  }
+  assert.equal(measure(FAMILY, 'en').chars, 1);
+});
+
 // ------------------------------------------------------ the rest of convert ----
 
 test('convert: empty input gives an empty result in every format, and unknown formats are refused', () => {
@@ -1038,8 +1077,9 @@ test('source: no HTML parsing of input, no network, no storage of text, safe to 
   assert.doesNotMatch(source, /localStorage|sessionStorage|indexedDB|document\.cookie/);
   assert.doesNotMatch(source, /\(\?<[=!]/, 'no lookbehind: older Safari cannot parse it');
   for (const match of source.matchAll(/^import .* from '([^']+)';$/gm)) assert.match(match[1], /^\.\.?\//, 'imports are relative');
-  // Only settings go into the store: one key, written from the options object.
-  assert.deepEqual([...source.matchAll(/store\.(?:set|get)\('(\w+)'/g)].map((m) => m[1]).sort(), ['options', 'options']);
+  // Only settings go into the store: one key, read at the start and read again
+  // just before a change is written, so another tab's changes are kept.
+  assert.deepEqual([...source.matchAll(/store\.(?:set|get)\('(\w+)'/g)].map((m) => m[1]).sort(), ['options', 'options', 'options']);
   // This file imported the module in Node, where there is no window or document.
   assert.equal(typeof globalThis.document, 'undefined');
   assert.equal(typeof tool.mount, 'function');
@@ -1095,6 +1135,8 @@ test('textDirection and dirFor: long text gets one direction, decided by its fir
   assert.equal(textDirection('', '123', '\u0645', 'a'), 'rtl', 'the first piece that has a letter decides');
   assert.equal(textDirection('', 'a', '\u0645'), 'ltr');
   assert.equal(dirFor(''), 'auto');
+  assert.equal(dirFor('', 'rtl'), 'rtl', 'an empty box takes the page\u2019s direction when one is given');
+  assert.equal(dirFor('a', 'rtl'), 'auto');
   assert.equal(dirFor('\u0645'.repeat(20000)), 'auto');
   assert.equal(dirFor('\u0645'.repeat(20001)), 'rtl');
   assert.equal(dirFor('QmVucmk='.repeat(5000)), 'ltr');
@@ -1134,9 +1176,10 @@ test('browser: text is converted as it is typed; copy, swap and clear do what th
     const input = page.locator(sel('input'));
     const output = page.locator(sel('output'));
 
-    // Both boxes take their direction from the text, and both have a label.
-    assert.equal(await input.getAttribute('dir'), 'auto');
-    assert.equal(await output.getAttribute('dir'), 'auto');
+    // Empty, both boxes follow the page (so a placeholder starts on the
+    // reader's side); with text in them, the text decides. Both have a label.
+    assert.equal(await input.getAttribute('dir'), 'ltr');
+    assert.equal(await output.getAttribute('dir'), 'ltr');
     assert.equal(await output.evaluate((el) => el.readOnly), true);
     assert.equal(await page.locator(ROOT).getByLabel(en.inputEncode, { exact: true }).count(), 1);
     assert.equal(await page.locator(ROOT).getByRole('textbox', { name: en.outEncoded, exact: true }).count(), 1);
@@ -1157,6 +1200,8 @@ test('browser: text is converted as it is typed; copy, swap and clear do what th
       steps.push(await output.inputValue());
     }
     assert.deepEqual(steps, ['Zg==', 'Zm8=', 'Zm9v', 'Zm9vYg==', 'Zm9vYmE=', 'Zm9vYmFy']);
+    assert.equal(await input.getAttribute('dir'), 'auto');
+    assert.equal(await output.getAttribute('dir'), 'auto');
 
     await input.fill('Hello, \u65e5\u672c\u8a9e');
     assert.equal(await output.inputValue(), 'SGVsbG8sIOaXpeacrOiqng==');
@@ -1755,10 +1800,10 @@ test('browser: a megabyte pasted in does not freeze the page', async () => {
     assert.equal(withoutMarks(await page.locator(sel('error')).textContent()), say(en.errBase64Char, { char: '*', position: number(expected.length + 1) }));
     assert.equal(await input.getAttribute('aria-invalid'), 'true');
 
-    // Back to ordinary text: the boxes follow the text again.
+    // Back to empty boxes: they follow the page again.
     await page.click(act('clear'));
-    assert.equal(await input.getAttribute('dir'), 'auto');
-    assert.equal(await output.getAttribute('dir'), 'auto');
+    assert.equal(await input.getAttribute('dir'), 'ltr');
+    assert.equal(await output.getAttribute('dir'), 'ltr');
 
     // A megabyte and a half of Base64 is pasted by the browser itself, with the
     // direction settled before it lands, and Ctrl+Z takes it back.
@@ -1786,7 +1831,7 @@ test('browser: a megabyte pasted in does not freeze the page', async () => {
     await page.keyboard.press('Control+Z');
     await page.waitForFunction((selector) => document.querySelector(selector).value === '', sel('input'));
     await page.waitForFunction((selector) => document.querySelector(selector).value === '', sel('output'));
-    assert.equal(await input.getAttribute('dir'), 'auto');
+    assert.equal(await input.getAttribute('dir'), 'ltr');
 
     await pick(page, 'direction', 'encode');
     await input.fill('abc');
@@ -1954,7 +1999,7 @@ test('browser: in Arabic, code samples inside sentences keep their own left-to-r
     await page.setInputFiles(`${ROOT} input[type="file"]`, { name: 'a.png', mimeType: 'image/png', buffer: Buffer.from([1, 2, 3]) });
     await page.locator(sel('file')).waitFor({ state: 'visible' });
     await collect('file');
-    for (const sample of ['%20', '&lt;', '<', '&#xE9;', 'data:', '\\uXXXX', '\\u{\u2026}', '%A', '\\u{110000}', ': / ? & = #', '0x']) assert.ok(seen.has(sample), `saw ${sample}`);
+    for (const sample of ['%20', '&lt;', '<', '&#xE9;', 'data:', '\\uXXXX', '\\u{\u2026}', '%A', '\\u{110000}', '/ ? : & = #', '0x']) assert.ok(seen.has(sample), `saw ${sample}`);
     // A lone "<" would be mirrored into ">" by the right-to-left text around it; inside its isolate it is not.
     assert.match(strings.ar.aboutHtml, /\u2066<\u2069/);
     assert.deepEqual(site.errors, []);
@@ -2148,5 +2193,207 @@ test('browser: on a phone the controls are big enough, long results wrap, and th
     assert.deepEqual(wide.errors, []);
   } finally {
     await wide.close();
+  }
+});
+
+// ------------------------------------------------- found in the review ----
+
+test('browser: in Arabic the empty boxes start on the right; typed Latin text still reads from the left', async () => {
+  const site = await open({ lang: 'ar', viewport: { width: 360, height: 740 } });
+  try {
+    const { page } = site;
+    await site.goto('encoder');
+    const input = page.locator(sel('input'));
+    const output = page.locator(sel('output'));
+    const direction = (box) => box.evaluate((el) => getComputedStyle(el).direction);
+    const code = (box) => box.evaluate((el) => el.classList.contains('mono'));
+    // An empty dir="auto" box is left to right, so the Arabic placeholder would start on the wrong side.
+    assert.equal(await direction(input), 'rtl');
+    assert.equal(await direction(output), 'rtl');
+    // A placeholder is a sentence: it is not set in the monospace font meant for code.
+    assert.equal(await code(output), false);
+    await input.fill('Hello');
+    assert.equal(await direction(input), 'ltr');
+    assert.equal(await direction(output), 'ltr');
+    assert.equal(await output.inputValue(), 'SGVsbG8=');
+    assert.equal(await code(output), true);
+    assert.equal(await code(input), false);
+    await page.click(act('clear'));
+    assert.equal(await direction(input), 'rtl');
+    assert.equal(await direction(output), 'rtl');
+    assert.equal(await code(output), false);
+    await pick(page, 'direction', 'decode');
+    assert.equal(await code(input), false);
+    await input.fill('SGVsbG8=');
+    assert.equal(await code(input), true);
+    assert.equal(await code(output), false);
+    await page.click(act('swap'));
+    assert.equal(await code(input), false);
+    assert.equal(await code(output), true);
+    await page.click(act('clear'));
+    await pick(page, 'direction', 'encode');
+    // And when the last character is deleted by hand.
+    await input.fill('a');
+    await input.press('Backspace');
+    assert.equal(await direction(input), 'rtl');
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('browser: where Intl cannot name units (Safari before 14.1), sizes are still written in the reader\u2019s language', async () => {
+  const site = await open();
+  try {
+    const { page } = site;
+    await site.context.addInitScript(() => {
+      const Real = Intl.NumberFormat;
+      const NumberFormat = function NumberFormat(locales, options) {
+        if (options && options.style === 'unit') throw new RangeError('Invalid option : style');
+        return new Real(locales, options);
+      };
+      NumberFormat.prototype = Real.prototype;
+      NumberFormat.supportedLocalesOf = Real.supportedLocalesOf.bind(Real);
+      Intl.NumberFormat = NumberFormat;
+    });
+    const locales = { de: 'de', fr: 'fr', ar: 'ar-u-nu-latn', ja: 'ja', en: 'en' };
+    for (const [lang, locale] of Object.entries(locales)) {
+      await site.goto('encoder', { lang });
+      const words = strings[lang];
+      const mb = (n) => say(words.megabytes, { n: new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(n) });
+      const hint = await page.locator(sel('drop-hint')).textContent();
+      assert.equal(hint, say(words.dropHint, { limit: mb(5) }), lang);
+      await page.setInputFiles(`${ROOT} input[type="file"]`, { name: 'huge.bin', mimeType: 'application/octet-stream', buffer: Buffer.alloc(MAX_FILE_BYTES + 1) });
+      const error = page.locator(sel('file-error'));
+      await error.waitFor({ state: 'visible' });
+      const message = await error.textContent();
+      assert.equal(message, say(words.errFileTooBig, { size: mb((MAX_FILE_BYTES + 1) / 1e6), limit: mb(5) }), lang);
+      if (lang !== 'en') assert.doesNotMatch(`${hint} ${message}`, /megabyte/i, `${lang}: no English unit name`);
+    }
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('browser: two tabs change different settings, and neither undoes the other\u2019s', async () => {
+  const site = await open();
+  try {
+    const { page, context } = site;
+    await site.goto('encoder');
+    const other = await context.newPage();
+    const otherErrors = [];
+    other.on('pageerror', (err) => otherErrors.push(err.message));
+    other.on('console', (msg) => msg.type() === 'error' && otherErrors.push(msg.text()));
+    await other.goto(page.url());
+    await other.waitForSelector(`${ROOT} > *`);
+
+    // The second tab switches to hex; the first, still showing Base64, then ticks URL-safe.
+    await pick(other, 'format', 'hex');
+    await page.check(opt('urlSafe'));
+    assert.deepEqual(await storedOptions(page), { ...DEFAULT_OPTIONS, format: 'hex', urlSafe: true });
+    // And the other way round.
+    await other.check(opt('hexUpper'));
+    assert.deepEqual(await storedOptions(page), { ...DEFAULT_OPTIONS, format: 'hex', urlSafe: true, hexUpper: true });
+    await pick(page, 'direction', 'decode');
+    assert.deepEqual(await storedOptions(page), { ...DEFAULT_OPTIONS, format: 'hex', direction: 'decode', urlSafe: true, hexUpper: true });
+    // Damaged storage in between is replaced, not merged.
+    await page.evaluate(() => localStorage.setItem('benri:encoder:options', '{"format":7'));
+    await other.uncheck(opt('hexUpper'));
+    assert.deepEqual(await storedOptions(page), DEFAULT_OPTIONS);
+    assert.deepEqual(site.errors, []);
+    assert.deepEqual(otherErrors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('browser: a change of language straight after a keystroke in long text keeps that keystroke', async () => {
+  const site = await open();
+  try {
+    const { page } = site;
+    await site.goto('encoder');
+    const long = 'a'.repeat(25000); // past the 20,000 characters converted on every keystroke
+    await page.fill(sel('input'), long);
+    await page.waitForFunction((selector) => document.querySelector(selector).value !== '', sel('output'));
+    // The keystroke and the change of language land inside the pause before the text is converted.
+    await page.evaluate((selector) => {
+      const box = document.querySelector(selector);
+      box.setRangeText('Z', box.value.length, box.value.length, 'end');
+      box.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: 'Z' }));
+      const language = document.querySelector('#lang-select');
+      language.value = 'ja';
+      language.dispatchEvent(new Event('change', { bubbles: true }));
+    }, sel('input'));
+    await page.waitForFunction(({ selector, text }) => document.querySelector(selector)?.textContent === text, { selector: `${sel('format')} legend`, text: strings.ja.formatLabel });
+    const kept = await page.locator(sel('input')).inputValue();
+    assert.equal(kept.length, long.length + 1);
+    assert.equal(kept.endsWith('aZ'), true);
+    await page.waitForFunction(({ selector, expected }) => document.querySelector(selector).value === expected, { selector: sel('output'), expected: Buffer.from(`${long}Z`).toString('base64').slice(0, DISPLAY_LIMIT) });
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+// Choices per row of a segmented switch, top to bottom.
+const rowsOf = (page, group) =>
+  page.$$eval(`${ROOT} [data-role="${group}"] .segmented__label`, (labels) => {
+    const rows = new Map();
+    for (const label of labels) {
+      const top = Math.round(label.getBoundingClientRect().top);
+      rows.set(top, (rows.get(top) || 0) + 1);
+    }
+    return [...rows.entries()].sort((a, b) => a[0] - b[0]).map((entry) => entry[1]);
+  });
+const even = (rows) => Math.max(...rows) - Math.min(...rows) <= 1;
+
+test('browser: on a phone a switch that wraps has even rows, never one choice alone; text at 200% never scrolls sideways', async () => {
+  const site = await open({ viewport: { width: 390, height: 800 } });
+  try {
+    const { page } = site;
+    for (const lang of LANG_CODES) {
+      for (const width of [320, 360, 390, 414]) {
+        await page.setViewportSize({ width, height: 800 });
+        await site.goto('encoder', { lang });
+        await page.waitForTimeout(50);
+        const rows = await rowsOf(page, 'format');
+        assert.ok(even(rows), `${lang} ${width}px: format rows ${rows}`);
+        await pick(page, 'format', 'hash');
+        await page.waitForTimeout(50);
+        const algorithms = await rowsOf(page, 'algorithm');
+        assert.ok(even(algorithms), `${lang} ${width}px: algorithm rows ${algorithms}`);
+        await pick(page, 'format', 'base64');
+      }
+      // Text enlarged to 200% on a 320 px screen: every view fits, the switches stay even.
+      await page.setViewportSize({ width: 320, height: 700 });
+      await site.goto('encoder', { lang });
+      await page.evaluate(() => (document.documentElement.style.fontSize = '200%'));
+      for (const format of FORMATS) {
+        await pick(page, 'format', format);
+        for (const direction of format === 'hash' ? ['encode'] : ['encode', 'decode']) {
+          if (format !== 'hash') await pick(page, 'direction', direction);
+          await page.waitForTimeout(30);
+          assert.ok((await sideways(page)) <= 0, `${lang} ${format} ${direction} at 200% scrolls sideways by ${await sideways(page)} px`);
+          assert.ok(even(await rowsOf(page, 'format')), `${lang} ${format} at 200%: format rows ${await rowsOf(page, 'format')}`);
+        }
+      }
+      await page.evaluate(() => (document.documentElement.style.fontSize = ''));
+    }
+    // Wide again: back on one row, with nothing left over from the phone layout.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await site.goto('encoder', { lang: 'hi' });
+    await page.setViewportSize({ width: 390, height: 800 });
+    await page.waitForFunction((root) => {
+      const tops = new Set([...document.querySelectorAll(`${root} [data-role="format"] .segmented__label`)].map((l) => Math.round(l.getBoundingClientRect().top)));
+      return tops.size === 2;
+    }, ROOT);
+    assert.deepEqual(await rowsOf(page, 'format'), [3, 3]);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.waitForFunction((root) => [...document.querySelectorAll(`${root} [data-role="format"] .segmented__label`)].every((l) => l.style.flexBasis === ''), ROOT);
+    assert.deepEqual(await rowsOf(page, 'format'), [6]);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
   }
 });
