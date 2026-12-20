@@ -31,6 +31,14 @@ const CORE = [
   'locales/core.js',
   'assets/icons/icon.svg',
   ...TOOL_IDS.flatMap((id) => [`tools/${id}/tool.js`, `tools/${id}/strings.js`]),
+  // Everything else a tool loads, so each one works on a first offline open.
+  // tests/sw.test.mjs fails if a file under tools/ is missing from this list.
+  'tools/color-converter/tool.css',
+  'tools/password-generator/wordlist.js',
+  'tools/qr-code/tool.css',
+  'tools/qr-code/vendor/qrcodegen.js',
+  'tools/timer/tool.css',
+  'tools/world-clock/tool.css',
 ];
 
 self.addEventListener('install', (event) => {

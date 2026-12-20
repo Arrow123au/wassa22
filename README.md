@@ -18,8 +18,8 @@ offline after the first visit.
 | 文字数カウント / Text counter | 文字数・単語数・行数・バイト数・読む時間 |
 | 日付計算 / Date calculator | 日数の計算、日付の足し引き、曜日や週番号 |
 | パーセント計算 / Percentage calculator | 割合・増減・割引・チップと割り勘 |
-| 色変換 / Color converter | HEX・RGB・HSL・OKLCH の変換、コントラスト確認 |
-| エンコード / Text encoder | Base64・URL・HTML・16 進・ハッシュ |
+| 色変換 / Color converter | HEX・RGB・HSL・HSV・CMYK・OKLCH の変換、コントラスト確認、配色 |
+| エンコード / Text encoder | Base64・URL・HTML・16 進・Unicode・ハッシュ（SHA-256 など） |
 | タイマー / Timer and stopwatch | カウントダウンとストップウォッチ |
 
 対応言語 / Languages: English, 日本語, 简体中文, Español, Français, Deutsch,
@@ -64,4 +64,11 @@ npm test
 
 ## ライセンス / License
 
-MIT。同梱している第三者のコードやデータのライセンスは、それぞれのフォルダに記載しています。
+MIT（[LICENSE](LICENSE)）。
+
+同梱している第三者のコードとデータ / Third-party code and data included:
+
+| | ライセンス / Licence | 場所 / Where |
+|---|---|---|
+| [QR Code generator library](https://www.nayuki.io/page/qr-code-generator-library) — Project Nayuki | MIT | `tools/qr-code/vendor/` |
+| [EFF Large Wordlist for Passphrases](https://www.eff.org/dice) — Electronic Frontier Foundation | [CC BY 3.0 US](https://creativecommons.org/licenses/by/3.0/us/) | `tools/password-generator/wordlist.js` |
