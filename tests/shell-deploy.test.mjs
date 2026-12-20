@@ -134,13 +134,15 @@ test('the deploy publishes exactly the site, with a version, and checks itself',
   }
 });
 
-function chromium() {
+/** The browser engine the tests run in (BENRI_BROWSER, as in helpers.mjs). */
+function engine() {
+  const name = process.env.BENRI_BROWSER || 'chromium';
   const require = createRequire(import.meta.url);
   try {
-    return require('playwright').chromium;
+    return require('playwright')[name];
   } catch {
     const extra = (process.env.NODE_PATH || '').split(':').filter(Boolean);
-    return require(require.resolve('playwright', { paths: [...extra, '/opt/node-tools/node_modules'] })).chromium;
+    return require(require.resolve('playwright', { paths: [...extra, '/opt/node-tools/node_modules'] }))[name];
   }
 }
 
@@ -148,7 +150,15 @@ test('a returning visitor gets a new version whole, never half, and a bad deploy
   const dir = checkout();
   const missing = new Set();
   const server = await startServer(0, { root: path.join(dir, '_site'), missing });
-  const browser = await chromium().launch();
+  // A browser that will not start must not leave the server running (the test
+  // file would then never end).
+  const browser = await engine()
+    .launch()
+    .catch(async (error) => {
+      await server.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+      throw error;
+    });
   // Built for the address it is served at, as on GitHub Pages.
   const build = (d) => buildFor(d, { baseUrl: server.url.replace(/\/$/, '') });
   try {
