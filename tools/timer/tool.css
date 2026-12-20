@@ -6,6 +6,10 @@
    there is room. */
 [data-tool='timer'] .tm-layout {
   display: grid;
+  /* A column no wider than the page, whatever is in it: with the text size
+     doubled on a small phone one long word ("Zurücksetzen") would otherwise
+     set the width of everything. */
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--gap);
   align-items: start;
 }
@@ -28,27 +32,40 @@
   max-inline-size: 100%;
 }
 /* The one thing to read from across the room. Sized from the panel, so
-   00:00:00 always fits on one line, on a 320 px phone as well. */
+   00:00:00 always fits on one line, on a 320 px phone as well. There is no
+   smallest size in rem: a floor that grows with the reader's text size is
+   what pushed the figures out of the panel when the text was enlarged. (The
+   first line of each pair is for browsers without container units.) */
 [data-tool='timer'] .tm-display {
-  font-size: clamp(2.5rem, 13vw, 6rem);
-  font-size: clamp(2.5rem, 20cqi, 6rem);
+  font-size: min(13vw, 6rem);
+  font-size: min(20cqi, 6rem);
   line-height: 1.15;
   white-space: nowrap;
 }
 /* Five characters (05:00) can be larger still on a phone… */
 [data-tool='timer'] .tm-display[data-size='short'] {
-  font-size: clamp(3rem, 17vw, 6rem);
-  font-size: clamp(3rem, 27cqi, 6rem);
+  font-size: min(17vw, 6rem);
+  font-size: min(27cqi, 6rem);
 }
 /* …and with hours and hundredths there are eleven to fit. */
 [data-tool='timer'] .tm-display[data-size='long'] {
-  font-size: clamp(2rem, 9.5vw, 4.5rem);
-  font-size: clamp(2rem, 14.5cqi, 4.5rem);
+  font-size: min(9.5vw, 4.5rem);
+  font-size: min(14.5cqi, 4.5rem);
 }
 /* A stopwatch that was left running for days: 100:00:00.00 and beyond. */
 [data-tool='timer'] .tm-display[data-size='huge'] {
-  font-size: clamp(1.5rem, 7vw, 3.5rem);
-  font-size: clamp(1.5rem, 11cqi, 3.5rem);
+  font-size: min(7vw, 3.5rem);
+  font-size: min(11cqi, 3.5rem);
+}
+/* A button whose one long word is wider than the panel (only with the text
+   size doubled on a small phone) may shrink and break the word rather than
+   push the page sideways. At ordinary sizes this changes nothing. */
+[data-tool='timer'] .btn-row > .btn,
+[data-tool='timer'] .row > .btn,
+[data-tool='timer'] .check > span {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
 }
 /* One line is kept free so starting the timer does not move the buttons. */
 [data-tool='timer'] .tm-meta {
@@ -123,9 +140,11 @@
 
 /* --------------------------------------------------------------- setting ---- */
 
+/* Three boxes side by side; with the text enlarged until "Seconds" no longer
+   fits over its box, they go underneath each other instead. */
 [data-tool='timer'] .tm-boxes {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 4.5rem), 1fr));
   gap: 0.5rem;
   align-items: end;
 }
@@ -140,7 +159,7 @@
 }
 [data-tool='timer'] .tm-presets {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(4.75rem, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 4.75rem), 1fr));
   gap: 0.5rem;
 }
 [data-tool='timer'] .tm-presets .btn {
@@ -149,6 +168,10 @@
 }
 [data-tool='timer'] .tm-volume {
   align-items: flex-end;
+}
+/* A slider is dragged with a thumb: as tall as every other control. */
+[data-tool='timer'] .tm-volume input[type='range'] {
+  min-block-size: var(--control-h);
 }
 
 /* ------------------------------------------------------------------ laps ---- */
@@ -231,6 +254,9 @@
   margin-inline: auto;
   inline-size: fit-content;
   max-inline-size: calc(100% - 2rem);
+  /* Never taller than the screen (very large text on a small phone). */
+  max-block-size: calc(100% - 2rem);
+  overflow-y: auto;
   display: flex;
   flex-wrap: wrap;
   align-items: center;

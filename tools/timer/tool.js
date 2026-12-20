@@ -23,8 +23,11 @@ export const PRESET_MINUTES = [1, 3, 5, 10, 15, 25, 30, 60];
 /** The alarm rings for this long after the end time, then goes quiet by itself. */
 export const RING_MS = 60 * 1000;
 export const MAX_LAPS = 999;
+/** The stopwatch counts no further than 9999:59:59.99 (about 416 days). */
+export const MAX_STOPWATCH_MS = 10000 * 3600 * 1000 - 10;
 
 const TICK_MS = 200;
+const SAID_FOR_MS = 8000;
 const VIBRATE_PATTERN = [300, 150, 300, 150, 300];
 const VIBRATE_EVERY_MS = 2100;
 const NOTIFY_TAG = 'benri-timer';
@@ -205,7 +208,9 @@ export function reviveTimer(raw, now) {
       return { status: 'paused', ...base, remaining };
     }
     if (raw.status === 'done' && finishedAt !== null) {
-      return { status: 'done', ...base, finishedAt, seen: raw.seen !== false };
+      // Nothing has finished in the future: the device clock was moved back,
+      // or the number is not one this tool wrote (it may not even be a date).
+      return { status: 'done', ...base, finishedAt: Math.min(finishedAt, now), seen: raw.seen !== false };
     }
   }
   return createTimer(set);
@@ -223,7 +228,8 @@ export function createStopwatch() {
 }
 
 export function swElapsed(state, now) {
-  return state.accumulated + (state.status === 'running' ? Math.max(0, now - state.startedAt) : 0);
+  const elapsed = state.accumulated + (state.status === 'running' ? Math.max(0, now - state.startedAt) : 0);
+  return Math.min(elapsed, MAX_STOPWATCH_MS);
 }
 
 /** Start, or carry on after a stop. */
@@ -248,7 +254,7 @@ export function reviveStopwatch(raw, now) {
   if (!raw || typeof raw !== 'object' || !['running', 'stopped'].includes(raw.status)) return createStopwatch();
   const accumulated = count(raw.accumulated);
   const startedAt = count(raw.startedAt);
-  if (accumulated === null || (raw.status === 'running' && startedAt === null)) return createStopwatch();
+  if (accumulated === null || accumulated > MAX_STOPWATCH_MS || (raw.status === 'running' && startedAt === null)) return createStopwatch();
   const state = {
     status: raw.status,
     // A start time in the future means the device clock was moved back.
@@ -258,8 +264,10 @@ export function reviveStopwatch(raw, now) {
   };
   const elapsed = swElapsed(state, now);
   let previous = 0;
-  for (const lap of Array.isArray(raw.laps) ? raw.laps.slice(0, MAX_LAPS) : []) {
-    if (count(lap) === null || lap < previous || lap > elapsed) break;
+  for (const value of Array.isArray(raw.laps) ? raw.laps.slice(0, MAX_LAPS) : []) {
+    if (count(value) === null) break;
+    const lap = Math.floor(value / 10) * 10; // whole hundredths, as swLap() stores them
+    if (lap < previous || lap > elapsed) break;
     state.laps.push(lap);
     previous = lap;
   }
@@ -358,14 +366,30 @@ function setData(el, key, value) {
 /** How much room a read-out needs: 05:00, 00:05:00, 01:00:00.00 or (days later) 100:00:00.00. */
 const sizeOf = (text) => (text.length > 11 ? 'huge' : text.length > 8 ? 'long' : text.length > 5 ? 'normal' : 'short');
 
-/** A clock time such as "2:32 PM", with the weekday when it is not today. */
-function timeOfDay(fmt, at, now) {
-  const a = new Date(at);
-  const b = new Date(now);
-  const sameDay = a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
-  const text = fmt.date(a, sameDay ? { hour: 'numeric', minute: '2-digit' } : { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+/** Whole days between two moments on the calendar (0 when both are on the same day). */
+export function calendarDaysApart(at, now) {
+  const midnight = (ms) => {
+    const d = new Date(ms);
+    return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+  };
+  return Math.round(Math.abs(midnight(at) - midnight(now)) / 86400000);
+}
+
+/**
+ * "Ends at 2:32 PM" / "Finished at 2:32 PM". On another day the weekday is
+ * given ("Ends Wed 1:05 AM"), and beyond a week the date, so that a timer
+ * found again weeks later does not seem to have ended this morning. Those
+ * two use the strings without "at": a preposition that suits a clock time is
+ * wrong before a day in most languages.
+ */
+export function whenText(t, fmt, kind, at, now) {
+  const days = calendarDaysApart(at, now);
+  const options = { hour: 'numeric', minute: '2-digit' };
+  if (days > 6) Object.assign(options, { year: 'numeric', month: 'short', day: 'numeric' });
+  else if (days > 0) options.weekday = 'short';
   // Isolated, so "2:32 PM" stays in one piece inside a right-to-left sentence.
-  return `\u2068${text}\u2069`;
+  const time = `\u2068${fmt.date(new Date(at), options)}\u2069`;
+  return t(`${kind}${days > 0 ? 'On' : 'At'}`, { time });
 }
 
 function vibrationSupported() {
@@ -411,13 +435,37 @@ function createEngine(ctx) {
     for (const view of views) if (view.showsTimer()) return true;
     return false;
   };
+  // What this tab last found (or put) in storage, as text. Anything else found
+  // there later was written by another tab, and is then newer than what this
+  // tab holds. Comparing with what was really stored, rather than with what
+  // this tab meant to store, keeps a tab whose writes fail (storage full or
+  // blocked) from mistaking its own old leftovers for news.
+  const seenIn = {};
+  const note = (key) => {
+    seenIn[key] = JSON.stringify(store.get(key));
+  };
+  for (const key of ['timer', 'stopwatch', 'settings']) note(key);
   const saveTimer = () => {
     store.set('timer', timer);
     // Asks the shell to load this tool on any page while there is a countdown
     // to carry on with, or an alarm nobody has seen yet (see resume() below).
     store.set('wake', timer.status === 'running' || (timer.status === 'done' && !timer.seen));
+    note('timer');
   };
-  const saveWatch = () => store.set('stopwatch', watch);
+  const saveWatch = () => {
+    store.set('stopwatch', watch);
+    note('stopwatch');
+  };
+  /** Calls `apply` with what another tab has saved under `key` since this tab last looked. */
+  const takeNews = (key, apply) => {
+    const raw = store.get(key);
+    const text = JSON.stringify(raw);
+    if (text === seenIn[key]) return false;
+    seenIn[key] = text;
+    if (raw === null) return false; // removed: what this tab holds stands
+    apply(raw);
+    return true;
+  };
 
   // -- sound ----------------------------------------------------------------
 
@@ -528,7 +576,11 @@ function createEngine(ctx) {
   // After a reload the timer is still running but no button has been pressed
   // on this page yet, so the browser would refuse to play the alarm. The first
   // tap or key press anywhere on the page unlocks it again.
-  function onGesture() {
+  function onGesture(event) {
+    // Not from the button that stops the alarm: the sound must not start up
+    // for the instant between the key going down and the click that ends it.
+    const target = event && event.target;
+    if (target && typeof target.closest === 'function' && target.closest('[data-tm="stop-alarm"], [data-tm="banner-stop"]')) return;
     if (settings.sound && (timer.status === 'running' || ringing)) audio.arm();
   }
   function syncUnlock() {
@@ -568,7 +620,7 @@ function createEngine(ctx) {
     }
   }
 
-  const finishedText = (now) => t('finishedAt', { time: timeOfDay(fmt, timer.finishedAt, now) });
+  const finishedText = (now) => whenText(t, fmt, 'finished', timer.finishedAt, now);
 
   function showNotification(now) {
     if (!settings.notify || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
@@ -691,15 +743,19 @@ function createEngine(ctx) {
       return;
     }
     if (!banner) {
-      const title = h('strong', { class: 'tm-banner__title' });
+      const title = h('strong', { class: 'tm-banner__title', id: nextId('tm-banner') });
       const meta = h('span', { class: 'note' });
       const stop = h('button', { type: 'button', class: 'btn btn--primary', dataset: { tm: 'banner-stop' }, onclick: () => api.stopAlarm() });
       const link = h('a', { class: 'btn', href: '#/timer', onclick: openTimer });
+      // Only the words are the alert. The buttons sit beside it, so that a
+      // screen reader is not made to read everything out again when "Stop
+      // alarm" turns into "Close" a minute later; the bar as a whole is a
+      // named region, which makes it easy to find.
       const el = h(
         'div',
-        { class: 'tm-banner', role: 'alert', dataset: { tool: 'timer' } },
+        { class: 'tm-banner', role: 'region', 'aria-labelledby': title.id, dataset: { tool: 'timer' } },
         h('span', { class: 'tm-banner__icon' }, icon(BELL_ICON, { size: 22 })),
-        h('span', { class: 'tm-banner__text' }, title, meta),
+        h('span', { class: 'tm-banner__text', role: 'alert' }, title, meta),
         h('span', { class: 'btn-row' }, stop, link),
       );
       document.body.append(el);
@@ -734,18 +790,27 @@ function createEngine(ctx) {
 
     const advanced = timerAdvance(timer, now);
     if (advanced !== timer) {
-      // The end time has just passed while this page was open.
+      // The end time has passed while this page was open. Before saying so,
+      // look at what is saved: while this tab slept (in the background, or in
+      // the browser's back/forward cache) another tab may have stopped the
+      // alarm, reset the timer or started a new one. Then there is nothing to
+      // announce here, and nothing of this tab's to save over the newer state.
       timer = advanced;
-      saveTimer();
-      rings += 1;
-      // Ring until one minute after the end time. If that minute is already
-      // over (the computer was asleep), say so on screen but stay quiet.
-      if (now - timer.finishedAt < RING_MS) {
-        ringing = true;
-        ringUntil = timer.finishedAt + RING_MS;
-      }
-      showNotification(now);
-      pendingEvents.push('finished');
+      takeNews('timer', (raw) => {
+        timer = reviveTimer(raw, now);
+      });
+      if (timer.status === 'done' && !timer.seen) {
+        saveTimer();
+        rings += 1;
+        // Ring until one minute after the end time. If that minute is already
+        // over (the computer was asleep), say so on screen but stay quiet.
+        if (now - timer.finishedAt < RING_MS) {
+          ringing = true;
+          ringUntil = timer.finishedAt + RING_MS;
+        }
+        showNotification(now);
+        pendingEvents.push('finished');
+      } else if (timer.status === 'running') armDeadline();
     }
     if (ringing && (timer.status !== 'done' || timer.seen || now >= ringUntil)) ringing = false;
     // Looking at the finished timer counts as having seen it.
@@ -808,32 +873,31 @@ function createEngine(ctx) {
   // take it over, so two tabs never disagree and "Stop alarm" works from both.
   function adopt() {
     const now = Date.now();
-    sync(now); // first let our own clock catch up, so a finish here still rings here
-    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-    const storedTimer = reviveTimer(store.get('timer'), now);
-    const storedWatch = reviveStopwatch(store.get('stopwatch'), now);
-    const storedSettings = reviveSettings(store.get('settings'));
-    let changed = false;
-    if (!same(storedTimer, reviveTimer(timer, now))) {
-      timer = storedTimer;
-      changed = true;
-    }
-    if (!same(storedWatch, reviveStopwatch(watch, now))) {
-      watch = storedWatch;
-      changed = true;
-    }
-    if (!same(storedSettings, settings)) {
-      settings = storedSettings;
-      audio.setVolume();
-      changed = true;
-    }
-    if (!changed) return;
+    // First let our own clock catch up, so a finish here still rings here
+    // (sync() itself checks that the timer is still the one that is saved).
+    sync(now);
+    const news = [
+      takeNews('timer', (raw) => {
+        timer = reviveTimer(raw, now);
+      }),
+      takeNews('stopwatch', (raw) => {
+        watch = reviveStopwatch(raw, now);
+      }),
+      takeNews('settings', (raw) => {
+        settings = reviveSettings(raw);
+        audio.setVolume();
+      }),
+    ];
+    if (!news.includes(true)) return;
     armDeadline();
     sync(now);
   }
 
+  // The tab is on screen again (or back from the back/forward cache). It may
+  // have slept through changes made in another tab without being told.
   function wake() {
     wakeBlocked = false;
+    adopt();
     armDeadline();
     sync();
   }
@@ -898,6 +962,7 @@ function createEngine(ctx) {
     setSetting(key, value) {
       settings = reviveSettings({ ...settings, [key]: value });
       store.set('settings', settings);
+      note('settings');
       audio.setVolume();
       if (key === 'sound' && value && (timer.status === 'running' || ringing)) audio.arm();
       wakeBlocked = false;
@@ -1004,15 +1069,23 @@ export default {
     let lapsKey = null;
     let frame = 0;
     let sayFrame = 0;
+    let sayTimer = 0;
 
     // State changes are announced here; the ticking display itself is not a
     // live region, or a screen reader would read out every second.
+    // Each one is taken away again after a few seconds: left in the page, a
+    // "Timer started" would still be found there, by someone reading on with
+    // a screen reader, long after that timer had finished.
     const status = h('p', { class: 'visually-hidden', role: 'status' });
     function say(text) {
       status.textContent = '';
       cancelAnimationFrame(sayFrame);
+      clearTimeout(sayTimer);
       sayFrame = requestAnimationFrame(() => {
         status.textContent = text;
+        sayTimer = setTimeout(() => {
+          status.textContent = '';
+        }, SAID_FOR_MS);
       });
     }
 
@@ -1086,7 +1159,7 @@ export default {
     // ------------------------------------------------------- timer: setting --
 
     const boxError = h('p', { class: 'error', id: nextId('tm-error'), hidden: true }, t('invalidTime'));
-    const zeroHint = h('p', { class: 'hint', hidden: true }, t('zeroHint'));
+    const zeroHint = h('p', { class: 'hint', id: nextId('tm-hint'), hidden: true }, t('zeroHint'));
     const boxes = {};
     const boxFields = [
       ['h', t('hours')],
@@ -1130,6 +1203,7 @@ export default {
 
     function onBoxInput() {
       const parts = {};
+      const wasInvalid = invalid;
       invalid = false;
       for (const key of ['h', 'm', 's']) {
         const input = boxes[key];
@@ -1146,6 +1220,8 @@ export default {
         parts[key] = ok ? n : 0;
       }
       boxError.hidden = !invalid;
+      // Said once when the mistake appears, not on every key after it.
+      if (invalid && !wasInvalid) say(t('invalidTime'));
       if (invalid) paint(Date.now());
       else {
         shownSet = partsToMs(parts);
@@ -1165,12 +1241,23 @@ export default {
       if (core.start(core.timer.set)) started();
     }
 
+    // "5 min", worded by the browser for the language in use. Intl directly,
+    // not ctx.fmt: on a browser too old to format units (Safari before 14.1)
+    // the shared formatter answers "5 minute" in every language, and here the
+    // tool has its own translated wording for that case.
+    const minutesLabel = (minutes) => {
+      try {
+        return new Intl.NumberFormat(ctx.locale, { style: 'unit', unit: 'minute' }).format(minutes);
+      } catch {
+        return t('minutesShort', { n: whole(minutes) });
+      }
+    };
     const presetsTitle = h('h3', { class: 'label', id: nextId('tm-presets') }, t('quickStart'));
     const presets = h(
       'div',
       { class: 'tm-presets', role: 'group', 'aria-labelledby': presetsTitle.id },
       PRESET_MINUTES.map((minutes) =>
-        button(fmt.number(minutes, { style: 'unit', unit: 'minute' }), {
+        button(minutesLabel(minutes), {
           dataset: { tm: 'preset', minutes: String(minutes) },
           onclick: () => {
             if (core.start(minutes * 60000)) started();
@@ -1377,17 +1464,24 @@ export default {
       const coarse = String(Math.floor(progress * 20 + 1e-9) * 5);
       if (tProgress.getAttribute('aria-valuenow') !== coarse) tProgress.setAttribute('aria-valuenow', coarse);
 
-      const key = `${state}:${tm.endAt}:${tm.finishedAt}`;
+      // (The wording depends on whether that is today, so midnight changes it.)
+      const key = `${state}:${tm.endAt}:${tm.finishedAt}:${new Date(now).getDate()}`;
       if (key !== metaKey) {
         metaKey = key;
-        if (state === 'running') setText(tMeta, t('endsAt', { time: timeOfDay(fmt, tm.endAt, now) }));
-        else if (state === 'done') setText(tMeta, t('finishedAt', { time: timeOfDay(fmt, tm.finishedAt, now) }));
+        if (state === 'running') setText(tMeta, whenText(t, fmt, 'ends', tm.endAt, now));
+        else if (state === 'done') setText(tMeta, whenText(t, fmt, 'finished', tm.finishedAt, now));
         else setText(tMeta, '');
       }
 
       setText(tGo, state === 'running' ? t('pause') : state === 'paused' ? t('resume') : tc('start'));
       tGo.hidden = state === 'done';
       tGo.disabled = state === 'idle' && (invalid || !(tm.set > 0));
+      // A switched-off Start button says why.
+      const why = !tGo.disabled ? null : invalid ? boxError.id : zeroHint.id;
+      if (tGo.getAttribute('aria-describedby') !== why) {
+        if (why) tGo.setAttribute('aria-describedby', why);
+        else tGo.removeAttribute('aria-describedby');
+      }
       tStopAlarm.hidden = !(state === 'done' && ringing);
       tRestart.hidden = state !== 'done';
       tRestart.classList.toggle('btn--primary', !ringing);
@@ -1540,6 +1634,7 @@ export default {
       document.removeEventListener('visibilitychange', onVisible);
       cancelAnimationFrame(frame);
       cancelAnimationFrame(sayFrame);
+      clearTimeout(sayTimer);
       frame = 0;
       detach();
     };

@@ -9,7 +9,7 @@
 // service worker pre-caches tool.js, so the tool opens offline even if it was
 // never opened while online.
 
-import { h, field, select, segmented, icon, clear, copyButton, debounce } from '../../assets/js/ui.js';
+import { h, field, select, segmented, icon, clear, copyButton } from '../../assets/js/ui.js';
 
 const LANGS = ['en', 'ja', 'zh', 'es', 'fr', 'de', 'pt', 'ko', 'ar', 'hi'];
 
@@ -91,7 +91,7 @@ yangon|Asia/Yangon|MM|Yangon|ヤンゴン|仰光|Rangún|Rangoun|Rangun|Yangon|�
 bangkok|Asia/Bangkok|TH|Bangkok|バンコク|曼谷|Bangkok|Bangkok|Bangkok|Bangkok|방콕|بانكوك|बैंकॉक
 jakarta|Asia/Jakarta|ID|Jakarta|ジャカルタ|雅加达|Yakarta|Jakarta|Jakarta|Jacarta|자카르타|جاكرتا|जकार्ता
 ho-chi-minh|Asia/Ho_Chi_Minh|VN|Ho Chi Minh City|ホーチミン|胡志明市|Ciudad Ho Chi Minh|Hô Chi Minh-Ville|Ho-Chi-Minh-Stadt|Cidade de Ho Chi Minh|호찌민|مدينة هو تشي منه|हो ची मिन्ह सिटी
-hanoi|Asia/Ho_Chi_Minh|VN|Hanoi|ハノイ|河内|Hanói|Hanoï|Hanoi|Hanói|하노이|هانوي|हनोई
+hanoi|Asia/Bangkok|VN|Hanoi|ハノイ|河内|Hanói|Hanoï|Hanoi|Hanói|하노이|هانوي|हनोई
 beijing|Asia/Shanghai|CN|Beijing|北京|北京|Pekín|Pékin|Peking|Pequim|베이징|بكين|बीजिंग
 shanghai|Asia/Shanghai|CN|Shanghai|上海|上海|Shanghái|Shanghai|Shanghai|Xangai|상하이|شنغهاي|शंघाई
 hong-kong|Asia/Hong_Kong|HK|Hong Kong|香港|香港|Hong Kong|Hong Kong|Hongkong|Hong Kong|홍콩|هونغ كونغ|हांगकांग
@@ -159,6 +159,16 @@ const ALSO = {
 
 // Short names for countries that Intl's display names spell out in full.
 const COUNTRY_ALSO = { US: 'usa america', GB: 'uk britain england', AE: 'uae', KR: 'korea', RU: 'russia', CN: 'prc' };
+
+// English country names for browsers without Intl.DisplayNames (before 2021),
+// so that typing a country still finds its cities there. Only searched, and
+// shown in the English interface; other languages show no country rather
+// than an English one.
+const COUNTRY_EN = Object.fromEntries(
+  `AS:American Samoa|US:United States|PF:French Polynesia|CA:Canada|MX:Mexico|CO:Colombia|PE:Peru|CU:Cuba|VE:Venezuela|CL:Chile|BO:Bolivia|BR:Brazil|AR:Argentina|GL:Greenland|PT:Portugal|CV:Cape Verde|GB:United Kingdom|IE:Ireland|IS:Iceland|GH:Ghana|MA:Morocco|FR:France|DE:Germany|ES:Spain|IT:Italy|NL:Netherlands|CH:Switzerland|SE:Sweden|PL:Poland|NG:Nigeria|GR:Greece|FI:Finland|UA:Ukraine|EG:Egypt|ZA:South Africa|IL:Israel|RU:Russia|TR:Turkey|SA:Saudi Arabia|KE:Kenya|IQ:Iraq|ET:Ethiopia|QA:Qatar|IR:Iran|AE:United Arab Emirates|AZ:Azerbaijan|AF:Afghanistan|PK:Pakistan|UZ:Uzbekistan|KZ:Kazakhstan|IN:India|LK:Sri Lanka|NP:Nepal|BD:Bangladesh|MM:Myanmar Burma|TH:Thailand|ID:Indonesia|VN:Vietnam|CN:China|HK:Hong Kong|SG:Singapore|TW:Taiwan|PH:Philippines|MY:Malaysia|AU:Australia|JP:Japan|KR:South Korea|NC:New Caledonia|NZ:New Zealand|FJ:Fiji|TO:Tonga|WS:Samoa|KI:Kiribati`
+    .split('|')
+    .map((pair) => pair.split(':')),
+);
 
 // Zones that were renamed: browsers with older data only know the old name.
 const LEGACY_ZONE = {
@@ -301,9 +311,22 @@ export function formatOffset(minutes) {
 
 // --------------------------------------------------------------- parsing ----
 
+// Browsers without a date or time picker hand over whatever was typed, which
+// may be in Arabic-Indic, Persian, Devanagari or full-width digits.
+const DIGIT_ZEROS = [0x0660, 0x06f0, 0x0966];
+function asciiDigits(text) {
+  return String(text ?? '')
+    .normalize('NFKC') // full-width digits, colon, slash, full stop and hyphen
+    .replace(/[\u0660-\u0669\u06f0-\u06f9\u0966-\u096f]/g, (ch) => {
+      const cp = ch.charCodeAt(0);
+      return String(cp - DIGIT_ZEROS.find((zero) => cp >= zero && cp <= zero + 9));
+    })
+    .replace(/[\u2010-\u2015\u2212]/g, '-');
+}
+
 /** "2026-12-19" (also 2026/12/19 and 2026.12.19) -> { year, month, day }, or null. */
 export function parseDate(text) {
-  const m = /^\s*(\d{4,6})[-/.](\d{1,2})[-/.](\d{1,2})\s*$/.exec(String(text ?? ''));
+  const m = /^\s*(\d{4,6})[-/.](\d{1,2})[-/.](\d{1,2})\s*$/.exec(asciiDigits(text));
   if (!m) return null;
   const year = Number(m[1]);
   const month = Number(m[2]);
@@ -315,7 +338,7 @@ export function parseDate(text) {
 
 /** "09:30", "9:30", "09:30:15", "9.30", "9h30" -> { hour, minute }, or null. */
 export function parseTime(text) {
-  const m = /^\s*(\d{1,2})[:.h](\d{2})(?::\d{2}(?:\.\d+)?)?\s*$/i.exec(String(text ?? ''));
+  const m = /^\s*(\d{1,2})[:.h](\d{2})(?::\d{2}(?:\.\d+)?)?\s*$/i.exec(asciiDigits(text));
   if (!m) return null;
   const hour = Number(m[1]);
   const minute = Number(m[2]);
@@ -352,7 +375,9 @@ export function hourKind(minuteOfDay) {
 export function meetingRows(baseZone, date, zones) {
   const rows = [];
   let t = wallToInstant(baseZone, { ...date, hour: 0, minute: 0 }).epochMs;
-  for (let i = 0; i < 30; i += 1) {
+  // 23 to 25 rows on any ordinary day; 47 the one time a place moved back
+  // across the date line and lived the same date twice.
+  for (let i = 0; i < 50; i += 1) {
     const base = zoneParts(baseZone, t);
     if (dayDelta(base, date) !== 0) break;
     const cells = zones.map((zone) => {
@@ -416,12 +441,14 @@ export function countryName(code, lang = 'en') {
     }
     regionNames.set(lang, names);
   }
+  let name = '';
   try {
-    const name = regionNames.get(lang)?.of(code);
-    return name && name !== code ? name : '';
+    name = regionNames.get(lang)?.of(code) || '';
   } catch {
-    return '';
+    name = '';
   }
+  if (name && name !== code) return name;
+  return lang === 'en' ? COUNTRY_EN[code] || '' : '';
 }
 
 /** "America/Argentina/Buenos_Aires" -> "Buenos Aires". */
@@ -432,15 +459,22 @@ export function zoneCityName(zone) {
 const searchIndex = new Map();
 function cityIndex(lang) {
   if (!searchIndex.has(lang)) {
+    const cityNames = new Set(CITIES.map((city) => normalize(city.names.en)));
     searchIndex.set(
       lang,
-      CITIES.map((city) => ({
-        city,
-        names: [city.names[lang], city.names.en, ...(ALSO[city.id] ? [ALSO[city.id]] : [])].map(normalize),
-        countries: [countryName(city.country, lang), countryName(city.country, 'en'), COUNTRY_ALSO[city.country] || ''].map(normalize).filter(Boolean),
-        code: city.country.toLowerCase(),
-        zone: normalize(zoneCityName(city.zone)),
-      })),
+      CITIES.map((city) => {
+        const zone = normalize(zoneCityName(city.zone));
+        return {
+          city,
+          names: [city.names[lang], city.names.en, ...(ALSO[city.id] ? [ALSO[city.id]] : [])].map(normalize),
+          countries: [countryName(city.country, lang), countryName(city.country, 'en'), COUNTRY_ALSO[city.country] || ''].map(normalize).filter(Boolean),
+          code: city.country.toLowerCase(),
+          // The zone's own name finds a city listed under another name
+          // ("Jerusalem" for Tel Aviv). A zone named after a city that has
+          // its own entry would only add noise: "Bangkok" is not Hanoi.
+          zone: cityNames.has(zone) ? '' : zone,
+        };
+      }),
     );
   }
   return searchIndex.get(lang);
@@ -489,7 +523,7 @@ export function searchPlaces(query, lang = 'en') {
   cityIndex(lang).forEach((entry, order) => {
     const byName = matchRank(entry.names, q);
     const byCountry = q === entry.code ? 0 : matchRank(entry.countries, q);
-    const byZone = q.length >= 3 ? matchRank([entry.zone], q) : Infinity;
+    const byZone = q.length >= 3 && entry.zone ? matchRank([entry.zone], q) : Infinity;
     // City names first, then countries, then the time zone's own name.
     const rank = Math.min(byName, 3 + byCountry, 6 + byZone);
     if (rank !== Infinity) found.push({ rank, order, place: { id: entry.city.id, zone: entry.city.zone, city: entry.city } });
@@ -564,6 +598,11 @@ const ICON = {
 
 const KIND_MARK = { work: '\u25cf', awake: '\u25cb', asleep: '\u2013' }; // ● ○ –
 
+// A saved place that is only a zone must look like "Europe/Oslo". The
+// POSIX-style "Etc/GMT+5" names are refused: their signs read backwards (that
+// one is UTC−5), so as a label they would mislead.
+const PLAIN_ZONE_ID = /^(?!Etc\/)[A-Z][A-Za-z]+(?:\/[A-Za-z0-9_+-]+)+$/;
+
 const CONVERT_KEEP_MS = 12 * HOUR;
 
 function setText(el, text) {
@@ -605,7 +644,7 @@ export default {
         const zone = resolveZone(city.zone);
         return zone ? { id, zone, city } : null;
       }
-      if (typeof id === 'string' && id.includes('/') && resolveZone(id)) return { id, zone: id, city: null };
+      if (typeof id === 'string' && PLAIN_ZONE_ID.test(id) && resolveZone(id)) return { id, zone: id, city: null };
       return null;
     }
 
@@ -624,7 +663,18 @@ export default {
       }
       return '';
     }
-    const localZoneName = zoneLongName(local.zone, Date.now()) || local.zone.replace(/_/g, ' ');
+    // Intl writes zone names for the middle of a sentence ("heure d’Europe
+    // centrale"); standing alone they start with a capital.
+    const capFirst = (text) => {
+      const [first = '', ...rest] = text;
+      return first.toLocaleUpperCase(lang) + rest.join('');
+    };
+    // The device's zone in words. "Etc/GMT+12" and its kind get none: the name
+    // would contradict the offset shown beside it (that zone is UTC−12).
+    const localZoneWords = /^Etc\//.test(local.zone) ? '' : zoneLongName(local.zone, Date.now());
+    const localZoneId = !localZoneWords && local.zone.includes('/') && !/^Etc\//.test(local.zone) ? local.zone.replace(/_/g, ' ') : '';
+    const localZoneName = localZoneWords || localZoneId;
+    const localZoneLabel = localZoneWords ? capFirst(localZoneWords) : localZoneId;
 
     // -------------------------------------------------------------- state ----
 
@@ -666,6 +716,24 @@ export default {
     // the page in some languages and adds dates when a range crosses midnight.
     const fmtRange = (zone, startMs, endMs) => `${fmtTime(zone, startMs)} \u2013 ${fmtTime(zone, endMs)}`;
 
+    // Intl directly, not ctx.fmt: the shared formatter never throws for options
+    // a browser lacks (it would print "5 hour" in every language), and here the
+    // tool has its own wording for that case, phrased so no plural is needed.
+    const unitFormats = new Map();
+    function unitText(value, unit, fallbackKey) {
+      if (!unitFormats.has(unit)) {
+        let format = null;
+        try {
+          format = new Intl.NumberFormat(locale, { style: 'unit', unit, unitDisplay: 'short' });
+        } catch {
+          format = null; // Safari before 14.1
+        }
+        unitFormats.set(unit, format);
+      }
+      const format = unitFormats.get(unit);
+      return format ? format.format(value) : t(fallbackKey, { n: fmt.number(value) });
+    }
+
     const durations = new Map();
     function fmtDuration(minutes) {
       const total = Math.round(Math.abs(minutes));
@@ -673,49 +741,75 @@ export default {
         const hours = Math.floor(total / 60);
         const mins = total % 60;
         const parts = [];
-        try {
-          if (hours) parts.push(fmt.number(hours, { style: 'unit', unit: 'hour', unitDisplay: 'short' }));
-          if (mins || !hours) parts.push(fmt.number(mins, { style: 'unit', unit: 'minute', unitDisplay: 'short' }));
-        } catch {
-          parts.length = 0;
-          parts.push(`${fmt.number(hours)}:${pad2(mins)}`);
-        }
+        if (hours) parts.push(unitText(hours, 'hour', 'hoursShort'));
+        if (mins || !hours) parts.push(unitText(mins, 'minute', 'minutesShort'));
         durations.set(total, parts.join(' '));
       }
       return durations.get(total);
     }
 
-    function fmtDayShift(days) {
-      try {
-        return fmt.number(days, { style: 'unit', unit: 'day', unitDisplay: 'long', signDisplay: 'always' });
-      } catch {
-        return `${days > 0 ? '+' : '\u2212'}${fmt.number(Math.abs(days))}`;
-      }
+    // How far another place's calendar is from the one being compared with.
+    // Written out rather than formatted as "+1 day": Arabic's unit patterns
+    // print "يوم" for +1 and for −1 alike, dropping the sign and the number.
+    // No two zones are ever more than two calendar days apart.
+    function dayShiftText(days) {
+      if (days === 1) return t('dayNext');
+      if (days === -1) return t('dayPrev');
+      if (days === 2) return t('dayNext2');
+      if (days === -2) return t('dayPrev2');
+      return signedNumber(days);
+    }
+    const signedNumber = (n) => `${n > 0 ? '+' : '\u2212'}${fmt.number(Math.abs(n))}`;
+
+    // "6 hr behind you", with the duration kept on one line.
+    function setDifference(el, minutes) {
+      clear(el);
+      if (Math.abs(minutes) < 0.5) el.append(t('sameTime'));
+      else fill(el, t(minutes > 0 ? 'ahead' : 'behind'), { duration: h('span', { class: 'wc-nobr' }, fmtDuration(minutes)) });
     }
 
-    function differenceText(minutes) {
-      if (Math.abs(minutes) < 0.5) return t('sameTime');
-      return t(minutes > 0 ? 'ahead' : 'behind', { duration: fmtDuration(minutes) });
-    }
-
+    // On the clocks the comparison is with today, so the everyday words fit.
     function dayTagText(days) {
       if (days === 1) return t('tomorrow');
       if (days === -1) return t('yesterday');
-      return fmtDayShift(days);
+      return dayShiftText(days);
     }
 
     // The country for a city; the zone id for a place that is only a zone.
-    const placeDetail = (entry) => (entry.city ? countryName(entry.city.country, lang) : entry.local ? localZoneName : entry.zone.replace(/_/g, ' '));
+    const placeDetail = (entry) => (entry.city ? countryName(entry.city.country, lang) : entry.local ? localZoneLabel : entry.zone.replace(/_/g, ' '));
+    // Zone ids are Latin text whatever the language: keep them left to right.
+    const detailIsId = (entry) => (entry.local ? !localZoneWords : !entry.city);
 
     // --------------------------------------------------------------- shell ----
+
+    // "Japan ·" as one piece of a details line: a line may break between
+    // pieces, never between a figure and its unit or before the dot (which
+    // hangs on to its word with a no-break space).
+    const piece = (content, more) => h('span', { class: 'wc-piece' }, content, more ? '\u00a0\u00b7' : null);
 
     const viewHost = h('div', { class: 'stack' });
     const liveStatus = h('p', { class: 'visually-hidden', role: 'status' });
     let stopView = null;
 
+    // One polite announcement at a time, made once the typing pauses. A later
+    // call, an empty one or leaving the view drops whatever was still waiting,
+    // so nothing is read out about a screen that is no longer there.
+    let sayTimer = 0;
+    function say(text, delay = 0) {
+      clearTimeout(sayTimer);
+      sayTimer = 0;
+      if (!text || !delay) liveStatus.textContent = text || '';
+      else
+        sayTimer = setTimeout(() => {
+          sayTimer = 0;
+          liveStatus.textContent = text;
+        }, delay);
+    }
+
     function renderView() {
       if (stopView) stopView();
       stopView = null;
+      say('');
       clear(viewHost);
       stopView = state.view === 'convert' ? renderConvert() : renderClocks();
     }
@@ -785,7 +879,8 @@ export default {
             tag: h('span', { class: 'wc-tag' }),
             date: h('span', { class: 'wc-city__date' }),
             offset: h('span', { class: 'ltr' }),
-            diff: h('span'),
+            diff: h('span', { class: 'wc-piece' }),
+            diffMinutes: null,
           };
           row.day = h('span', { class: 'wc-city__day', hidden: true }, row.tag, ' ', row.date);
           const move = (step) => {
@@ -799,7 +894,7 @@ export default {
             const moved = list.querySelector(`[data-city="${CSS_ESCAPE(entry.id)}"]`);
             const wanted = moved?.querySelector(`[data-act="${step < 0 ? 'up' : 'down'}"]`);
             (wanted && !wanted.disabled ? wanted : moved?.querySelector('button:not([disabled])'))?.focus();
-            liveStatus.textContent = t('movedTo', { city: name, position: fmt.number(to + 1), total: fmt.number(state.cities.length) });
+            say(t('movedTo', { city: name, position: fmt.number(to + 1), total: fmt.number(state.cities.length) }));
           };
           const iconButton = (act, label, onclick, disabled) =>
             h('button', { type: 'button', class: 'btn btn--quiet btn--icon', dataset: { act }, 'aria-label': label, title: label, disabled, onclick }, icon(ICON[act], { size: 20 }));
@@ -810,7 +905,7 @@ export default {
               'div',
               { class: 'wc-city__info' },
               h('span', { class: 'wc-city__name', lang: entry.city ? null : 'en' }, name),
-              h('span', { class: 'wc-city__meta note' }, detail ? h('span', { class: entry.city ? null : 'ltr' }, detail) : null, detail ? ' \u00b7 ' : null, row.offset, ' \u00b7 ', row.diff),
+              h('span', { class: 'wc-city__meta note' }, detail ? piece(h('span', { class: detailIsId(entry) ? 'ltr' : null }, detail), true) : null, detail ? ' ' : null, piece(row.offset, true), ' ', row.diff),
             ),
             h('div', { class: 'wc-city__clock' }, row.time, row.day),
             h(
@@ -853,12 +948,34 @@ export default {
           const days = dayDelta(there, here);
           setText(row.time, fmtTime(zone, now));
           setText(row.offset, formatOffset(offset));
-          setText(row.diff, differenceText(offset - hereOffset));
+          if (row.diffMinutes !== offset - hereOffset) {
+            row.diffMinutes = offset - hereOffset;
+            setDifference(row.diff, row.diffMinutes);
+          }
           row.day.hidden = days === 0;
           if (days !== 0) {
             setText(row.tag, dayTagText(days));
             setText(row.date, fmtDateShort(zone, now));
           }
+        }
+      }
+
+      // The big clock must stay on one line: "오전 12:34:56" does not fit a narrow
+      // panel at full size, and wrapped it reads as two things. The stylesheet
+      // sizes it from the room there is and from this, its widest text in ems.
+      function fitLocalClock() {
+        try {
+          const probe = h('span', { 'aria-hidden': 'true', style: { position: 'absolute', visibility: 'hidden', whiteSpace: 'nowrap', fontSize: '100px' } });
+          localTime.append(probe);
+          let widest = 0;
+          for (const hour of [0, 12, 22]) {
+            probe.textContent = fmtTime('UTC', utcMs(2000, 1, 1, hour, 38, 58), true);
+            widest = Math.max(widest, probe.getBoundingClientRect().width);
+          }
+          probe.remove();
+          if (widest > 0) localTime.style.setProperty('--wc-fit', String(Math.ceil(widest + 20) / 100));
+        } catch {
+          /* the stylesheet has a safe default */
         }
       }
 
@@ -875,11 +992,14 @@ export default {
         dataset: { wc: 'search' },
       });
       const results = h('ul', { class: 'wc-results', 'aria-label': t('resultsLabel'), dataset: { wc: 'results' }, hidden: true });
-      const searchNote = h('p', { class: 'note', role: 'status', dataset: { wc: 'search-note' } });
+      // Not a live region itself: it would be read out again at every keystroke.
+      // What a screen reader hears goes through say(), once typing pauses.
+      const searchNote = h('p', { class: 'note', dataset: { wc: 'search-note' } });
       const RESULT_LIMIT = 8;
+      const listIsFull = () => state.cities.length >= MAX_CITIES;
 
       function addPlace(place) {
-        if (state.cities.includes(place.id) || state.cities.length >= MAX_CITIES) return;
+        if (state.cities.includes(place.id) || listIsFull()) return;
         const entry = getEntry(place.id);
         if (!entry) return;
         state.cities.push(place.id);
@@ -892,11 +1012,12 @@ export default {
         ctx.toast(t('added', { city: nameOf(entry) }));
       }
 
-      function refreshResults() {
+      function refreshResults({ announce = false } = {}) {
         const query = search.value.trim();
         clear(results);
         const found = query ? searchPlaces(query, lang).filter((place) => resolveZone(place.zone)) : [];
         const now = Date.now();
+        const full = listIsFull();
         for (const place of found.slice(0, RESULT_LIMIT)) {
           const entry = getEntry(place.id);
           if (!entry) continue;
@@ -911,7 +1032,7 @@ export default {
                 {
                   type: 'button',
                   class: 'btn wc-result',
-                  disabled: onList,
+                  disabled: onList || full,
                   dataset: { place: place.id },
                   onclick: () => addPlace(place),
                   onkeydown: (e) => {
@@ -931,23 +1052,33 @@ export default {
                 h(
                   'span',
                   { class: 'wc-result__meta' },
-                  detail ? h('span', { class: entry.city ? null : 'ltr' }, detail) : null,
-                  detail ? ' \u00b7 ' : null,
-                  h('span', { class: 'ltr' }, formatOffset(zoneOffset(entry.zone, now))),
-                  onList ? ' \u00b7 ' : null,
-                  onList ? t('onList') : null,
+                  detail ? piece(h('span', { class: detailIsId(entry) ? 'ltr' : null }, detail), true) : null,
+                  detail ? ' ' : null,
+                  piece(h('span', { class: 'ltr' }, formatOffset(zoneOffset(entry.zone, now))), onList),
+                  onList ? ' ' : null,
+                  onList ? piece(t('onList')) : null,
                 ),
               ),
             ),
           );
         }
-        results.hidden = results.children.length === 0;
-        if (!query) searchNote.textContent = '';
-        else if (found.length === 0) searchNote.textContent = t('noMatch', { query });
-        else searchNote.textContent = found.length > RESULT_LIMIT ? t('moreMatches') : '';
+        const shown = results.children.length;
+        results.hidden = shown === 0;
+        // A full list says so before anyone wonders why nothing can be added.
+        const fullNote = full ? t('listFull', { max: fmt.number(MAX_CITIES) }) : '';
+        let note = fullNote;
+        let spoken = '';
+        if (query && found.length === 0) note = spoken = t('noMatch', { query });
+        else if (query) {
+          const more = found.length > RESULT_LIMIT ? t('moreMatches') : '';
+          note = fullNote || more;
+          spoken = [t('matchCount', { count: fmt.number(shown) }), more, fullNote].filter(Boolean).join(' ');
+        }
+        searchNote.textContent = note;
+        if (announce) say(spoken, 700);
       }
 
-      search.addEventListener('input', refreshResults);
+      search.addEventListener('input', () => refreshResults({ announce: true }));
       search.addEventListener('keydown', (e) => {
         const first = results.querySelector('button:not([disabled])');
         if (e.key === 'ArrowDown' && first) {
@@ -966,9 +1097,15 @@ export default {
           h(
             'section',
             { class: 'panel stack stack--tight', 'aria-live': 'off' },
-            h('div', { class: 'result' }, h('p', { class: 'result__label' }, t('yourTime')), localTime),
+            h('div', { class: 'result wc-local' }, h('p', { class: 'result__label' }, t('yourTime')), localTime),
             localDate,
-            h('p', { class: 'note' }, h('span', { dataset: { wc: 'local-zone' } }, localZoneName), ' \u00b7 ', localOffset),
+            h(
+              'p',
+              { class: 'note' },
+              localZoneLabel ? piece(h('span', { class: localZoneWords ? null : 'ltr', dataset: { wc: 'local-zone' } }, localZoneLabel), true) : null,
+              localZoneLabel ? ' ' : null,
+              piece(localOffset),
+            ),
           ),
           h(
             'section',
@@ -984,6 +1121,8 @@ export default {
 
       buildRows();
       tick();
+      fitLocalClock();
+      refreshResults();
 
       // Tick on the second boundary, re-aiming every time so that late timers
       // (a busy phone, a background tab) never add up to drift.
@@ -1030,7 +1169,9 @@ export default {
         conv.time = isoTime(now);
         conv.later = false;
       }
-      if (fresh && typeof saved.date === 'string' && typeof saved.time === 'string') {
+      // Only a date and a time that still read as such are brought back: a
+      // damaged entry would otherwise reopen the page on two error messages.
+      if (fresh && typeof saved.date === 'string' && typeof saved.time === 'string' && parseDate(saved.date) && parseTime(saved.time)) {
         conv.date = saved.date;
         conv.time = saved.time;
       } else setToNow();
@@ -1060,7 +1201,7 @@ export default {
           .map((city) => ({ value: city.id, label: city.names[lang] }))
           .sort((a, b) => collator.compare(a.label, b.label));
         return [
-          { label: t('groupMine'), options: mine.map((e) => ({ value: e.id, label: e.local ? t('localOption', { zone: localZoneName }) : nameOf(e) })) },
+          { label: t('groupMine'), options: mine.map((e) => ({ value: e.id, label: e.local ? t('localOption', { zone: localZoneName || formatOffset(zoneOffset(local.zone, Date.now())) }) : nameOf(e) })) },
           { label: t('groupAll'), options: others },
         ];
       }
@@ -1083,9 +1224,12 @@ export default {
       const meetHost = h('div', { class: 'stack', dataset: { wc: 'meet' } });
       const details = h('div', { class: 'stack' });
 
-      const announce = debounce((text) => {
-        liveStatus.textContent = text;
-      }, 700);
+      // Nothing is read out while the view draws itself: arriving, reloading,
+      // changing language or clock format is not a new result.
+      let quiet = true;
+      const announce = (text) => {
+        if (!quiet) say(text, 700);
+      };
 
       function setError(input, errorEl, message) {
         errorEl.hidden = !message;
@@ -1110,8 +1254,9 @@ export default {
         let dateMessage = '';
         if (dateTyped && !date) dateMessage = t('dateFormat', { example: '2026-03-28' });
         else if (date && (date.year < 1900 || date.year > 2100)) dateMessage = t('dateRange');
+        const timeMessage = timeTyped && !time ? t('timeFormat', { example: '14:30' }) : '';
         setError(dateInput, dateError, dateMessage);
-        setError(timeInput, timeError, timeTyped && !time ? t('timeFormat', { example: '14:30' }) : '');
+        setError(timeInput, timeError, timeMessage);
 
         notice.hidden = true;
         laterRow.hidden = true;
@@ -1126,17 +1271,22 @@ export default {
           copyText = '';
           copy.disabled = true;
           details.hidden = true;
-          announce('');
+          // The messages are beside their boxes; this is how they get heard.
+          announce([dateMessage, timeMessage].filter(Boolean).join(' '));
           return;
         }
 
         const found = wallToInstant(from.zone, { ...date, ...time }, { prefer: conv.later ? 'later' : 'earlier' });
         const ms = found.epochMs;
         const typed = fmtWall(time);
+        if (found.kind !== 'overlap') conv.later = false;
 
         if (found.kind === 'gap') {
           notice.hidden = false;
-          notice.textContent = t('gapNote', { city: nameOf(from), time: typed, used: fmtWall(found.wall) });
+          // Usually the clocks skip an hour. Where they skip past midnight, or
+          // skip a whole day (Samoa had no 30 December 2011), say which day.
+          const sameDay = isoDate(found.wall) === isoDate(date);
+          notice.textContent = t('gapNote', { city: nameOf(from), time: typed, used: sameDay ? fmtWall(found.wall) : fmtDateTime(from.zone, ms) });
         } else if (found.kind === 'overlap') {
           notice.hidden = false;
           laterRow.hidden = false;
@@ -1154,16 +1304,17 @@ export default {
         const shift = dayDelta(toParts, fromParts);
         resultLabel.textContent = to.local ? t('yourTime') : t('timeIn', { city: nameOf(to) });
         resultValue.textContent = fmtTime(to.zone, ms);
-        put(clear(resultDate), fmtDateLong(to.zone, ms), shift ? ' ' : null, shift ? h('span', { class: 'wc-tag' }, fmtDayShift(shift)) : null);
+        put(clear(resultDate), fmtDateLong(to.zone, ms), shift ? ' ' : null, shift ? h('span', { class: 'wc-tag' }, dayShiftText(shift)) : null);
         const toOffset = zoneOffset(to.zone, ms);
         const fromOffset = zoneOffset(from.zone, ms);
-        clear(resultMeta).append(h('span', { class: 'ltr' }, formatOffset(toOffset)));
         const toDetail = placeDetail(to);
-        if (toDetail) resultMeta.prepend(h('span', { class: to.city || to.local ? null : 'ltr' }, toDetail), ' \u00b7 ');
+        put(clear(resultMeta), toDetail ? piece(h('span', { class: detailIsId(to) ? 'ltr' : null }, toDetail), true) : null, toDetail ? ' ' : null, piece(h('span', { class: 'ltr' }, formatOffset(toOffset))));
 
-        const plainName = (entry) => (entry.local ? localZoneName : nameOf(entry));
-        const line = (entry, offset) => `${plainName(entry)}: ${fmtDateTime(entry.zone, ms)} (${formatOffset(offset)})`;
-        copyText = `${line(from, fromOffset)} = ${line(to, toOffset)}`;
+        // What is copied gets pasted for someone else to read, so "your time"
+        // is named by its zone.
+        const line = (place, entry, offset) => t('copyLine', { place, when: fmtDateTime(entry.zone, ms), offset: formatOffset(offset) });
+        const plainName = (entry, offset) => (entry.local ? localZoneLabel || formatOffset(offset) : nameOf(entry));
+        copyText = `${line(plainName(from, fromOffset), from, fromOffset)} = ${line(plainName(to, toOffset), to, toOffset)}`;
         copy.disabled = false;
         details.hidden = false;
 
@@ -1184,21 +1335,24 @@ export default {
                 null,
                 h('span', { class: 'wc-strong' }, fmtTime(place.zone, ms)),
                 ' ',
-                h('span', { class: 'wc-when note' }, h('span', { class: 'wc-when__date' }, fmtDateShort(place.zone, ms)), days ? ' ' : null, days ? h('span', { class: 'wc-tag' }, fmtDayShift(days)) : null),
+                h('span', { class: 'wc-when note' }, h('span', { class: 'wc-when__date' }, fmtDateShort(place.zone, ms)), days ? ' ' : null, days ? h('span', { class: 'wc-tag' }, dayShiftText(days)) : null),
               ),
             ),
           );
         }
 
-        renderMeeting(from, date, places);
+        renderMeeting(from, date, found.wall, places);
 
-        announce(`${notice.hidden ? '' : `${notice.textContent} `}${nameOf(from)} ${fmtTime(from.zone, ms)} = ${nameOf(to)} ${fmtTime(to.zone, ms)}${shift ? ` (${fmtDayShift(shift)})` : ''}`);
+        // The answer with its date, after any warning about the typed time.
+        announce(`${notice.hidden ? '' : `${notice.textContent} `}${line(nameOf(to), to, toOffset)}`);
       }
 
-      function renderMeeting(from, date, places) {
+      function renderMeeting(from, date, usedDate, places) {
         clear(meetHost);
         const zones = places.map((p) => p.zone);
-        const rows = meetingRows(from.zone, date, zones);
+        let rows = meetingRows(from.zone, date, zones);
+        // A day the calendar skipped has no hours: show the day used instead.
+        if (!rows.length) rows = meetingRows(from.zone, usedDate, zones);
         if (!rows.length) return;
         const dayMs = rows[0].epochMs;
 
@@ -1238,9 +1392,12 @@ export default {
             h('span', { class: `wc-mark wc-mark--${c.kind}`, 'aria-hidden': 'true' }, KIND_MARK[c.kind]),
             ' ',
             h('span', { class: 'wc-cell__time' }, fmtTime(zone, ms)),
-            c.dayDelta ? h('sup', { class: 'ltr wc-cell__shift' }, `${c.dayDelta > 0 ? '+' : '\u2212'}${fmt.number(Math.abs(c.dayDelta))}`) : null,
-            h('span', { class: 'visually-hidden' }, `, ${kindLabel[c.kind]}`),
+            // Seen as "+1"; heard as "next day".
+            c.dayDelta ? h('sup', { class: 'ltr wc-cell__shift', 'aria-hidden': 'true' }, signedNumber(c.dayDelta)) : null,
+            h('span', { class: 'visually-hidden' }, `${c.dayDelta ? `, ${dayShiftText(c.dayDelta)}` : ''}, ${kindLabel[c.kind]}`),
           );
+        const shifted = rows.some((row) => row.cells.some((c) => c.dayDelta));
+        const ltr = (text) => h('span', { class: 'ltr' }, text);
 
         const table = h(
           'table',
@@ -1283,6 +1440,7 @@ export default {
           summary,
           h('p', { class: 'note' }, t('meetIntro', { date: fmtDateLong(from.zone, dayMs) })),
           legend,
+          shifted ? fill(h('p', { class: 'note', dataset: { wc: 'legend-shift' } }), t('legendShift'), { plus: ltr(signedNumber(1)), minus: ltr(signedNumber(-1)) }) : null,
           places.length > 1 ? h('p', { class: 'note' }, t('legendAll')) : null,
           // position: relative keeps the hidden cell labels inside the scrolling box,
           // so they cannot widen the page.
@@ -1418,6 +1576,7 @@ export default {
       );
 
       update();
+      quiet = false;
       return null;
     }
 
@@ -1426,6 +1585,7 @@ export default {
     return () => {
       if (stopView) stopView();
       stopView = null;
+      clearTimeout(sayTimer);
     };
   },
 };

@@ -260,6 +260,143 @@ test('search finds cities by name, by country, in the current language and in En
   assert.equal(normalize('St. John’s'), 'st johns');
 });
 
+// Expected values computed with Python's zoneinfo from the IANA database, not
+// with the code under test: [zone, date, time, kind, first instant, second
+// instant when the time happens twice, the wall time used when it is skipped].
+const IANA_TABLE = [
+  ['Europe/London', '2026-03-29', '01:30', 'gap', '2026-03-29T01:30:00Z', null, '2026-03-29 02:30'],
+  ['Europe/London', '2026-10-25', '01:30', 'overlap', '2026-10-25T00:30:00Z', '2026-10-25T01:30:00Z', null],
+  ['Europe/Dublin', '2026-10-25', '01:30', 'overlap', '2026-10-25T00:30:00Z', '2026-10-25T01:30:00Z', null],
+  ['America/New_York', '2099-03-08', '02:30', 'gap', '2099-03-08T07:30:00Z', null, '2099-03-08 03:30'],
+  ['America/New_York', '2099-11-01', '01:30', 'overlap', '2099-11-01T05:30:00Z', '2099-11-01T06:30:00Z', null],
+  ['America/Los_Angeles', '1970-04-26', '02:30', 'gap', '1970-04-26T10:30:00Z', null, '1970-04-26 03:30'],
+  // Southern hemisphere: the clocks go forward in spring there too, which is October.
+  ['Australia/Sydney', '2026-10-04', '02:30', 'gap', '2026-10-03T16:30:00Z', null, '2026-10-04 03:30'],
+  ['Australia/Sydney', '2026-04-05', '02:30', 'overlap', '2026-04-04T15:30:00Z', '2026-04-04T16:30:00Z', null],
+  ['America/Santiago', '2026-09-06', '00:30', 'gap', '2026-09-06T04:30:00Z', null, '2026-09-06 01:30'],
+  ['America/Santiago', '2026-04-04', '23:30', 'overlap', '2026-04-05T02:30:00Z', '2026-04-05T03:30:00Z', null],
+  ['America/Sao_Paulo', '2018-11-04', '00:30', 'gap', '2018-11-04T03:30:00Z', null, '2018-11-04 01:30'],
+  ['America/Sao_Paulo', '2019-02-16', '23:30', 'overlap', '2019-02-17T01:30:00Z', '2019-02-17T02:30:00Z', null],
+  // Lord Howe Island moves its clocks by half an hour; the Chatham Islands sit at :45.
+  ['Australia/Lord_Howe', '2026-10-04', '02:15', 'gap', '2026-10-03T15:45:00Z', null, '2026-10-04 02:45'],
+  ['Australia/Lord_Howe', '2026-04-05', '01:45', 'overlap', '2026-04-04T14:45:00Z', '2026-04-04T15:15:00Z', null],
+  ['Pacific/Chatham', '2026-09-27', '03:00', 'gap', '2026-09-26T14:15:00Z', null, '2026-09-27 04:00'],
+  ['Pacific/Chatham', '2026-04-05', '03:00', 'overlap', '2026-04-04T13:15:00Z', '2026-04-04T14:15:00Z', null],
+  // Clocks that change at midnight: the skipped or repeated time touches two dates.
+  ['America/Havana', '2026-03-08', '00:30', 'gap', '2026-03-08T05:30:00Z', null, '2026-03-08 01:30'],
+  ['Africa/Cairo', '2026-04-24', '00:30', 'gap', '2026-04-23T22:30:00Z', null, '2026-04-24 01:30'],
+  ['Africa/Cairo', '2026-10-29', '23:30', 'overlap', '2026-10-29T20:30:00Z', '2026-10-29T21:30:00Z', null],
+  ['Atlantic/Azores', '2026-03-29', '00:30', 'gap', '2026-03-29T01:30:00Z', null, '2026-03-29 01:30'],
+  ['America/Nuuk', '2026-03-28', '23:30', 'gap', '2026-03-29T01:30:00Z', null, '2026-03-29 00:30'],
+  // Iran changed its clocks until 2022 and has not since.
+  ['Asia/Tehran', '2022-03-22', '00:30', 'gap', '2022-03-21T21:00:00Z', null, '2022-03-22 01:30'],
+  ['Asia/Tehran', '2026-03-22', '00:30', 'ok', '2026-03-21T21:00:00Z', null, null],
+  // Whole days that never happened: Samoa and Kiritimati crossed the date line.
+  ['Pacific/Apia', '2011-12-30', '12:00', 'gap', '2011-12-30T22:00:00Z', null, '2011-12-31 12:00'],
+  ['Pacific/Kiritimati', '1994-12-31', '12:00', 'gap', '1994-12-31T22:00:00Z', null, '1995-01-01 12:00'],
+  // Ordinary times at :30 and :45 offsets, at both ends of the date line, long ago and far ahead.
+  ['Asia/Kathmandu', '2026-01-01', '00:00', 'ok', '2025-12-31T18:15:00Z', null, null],
+  ['Asia/Kolkata', '2026-06-15', '12:00', 'ok', '2026-06-15T06:30:00Z', null, null],
+  ['Australia/Eucla', '2026-06-15', '12:00', 'ok', '2026-06-15T03:15:00Z', null, null],
+  ['Pacific/Kiritimati', '2026-01-01', '00:00', 'ok', '2025-12-31T10:00:00Z', null, null],
+  ['Pacific/Pago_Pago', '2026-01-01', '23:59', 'ok', '2026-01-02T10:59:00Z', null, null],
+  ['Asia/Tokyo', '1964-10-10', '14:00', 'ok', '1964-10-10T05:00:00Z', null, null],
+  ['Europe/Paris', '2100-12-31', '23:59', 'ok', '2100-12-31T22:59:00Z', null, null],
+];
+
+test('zone arithmetic agrees with the IANA database on awkward days', () => {
+  for (const [zone, date, time, kind, first, second, used] of IANA_TABLE) {
+    const label = `${zone} ${date} ${time}`;
+    const wall = { ...parseDate(date), ...parseTime(time) };
+    const found = wallToInstant(zone, wall);
+    assert.equal(found.kind, kind === 'ok' ? 'exact' : kind, label);
+    assert.equal(iso(found.epochMs), first, label);
+    // Whichever way it was reached, the instant shows that wall time in that zone.
+    const shown = zoneParts(zone, found.epochMs);
+    const pad = (n) => String(n).padStart(2, '0');
+    const shownText = `${shown.year}-${pad(shown.month)}-${pad(shown.day)} ${pad(shown.hour)}:${pad(shown.minute)}`;
+    assert.equal(shownText, used || `${date} ${time}`, label);
+    if (kind === 'gap') assert.equal(`${found.wall.year}-${pad(found.wall.month)}-${pad(found.wall.day)} ${pad(found.wall.hour)}:${pad(found.wall.minute)}`, used, label);
+    if (kind === 'overlap') {
+      assert.equal(iso(found.later), second, label);
+      assert.equal(iso(wallToInstant(zone, wall, { prefer: 'later' }).epochMs), second, label);
+    }
+  }
+});
+
+test('meetingRows: short days, long days and days the calendar skipped', () => {
+  // Hours in the day, counted with Python's zoneinfo.
+  const days = [
+    ['Europe/London', '2026-03-29', 23],
+    ['Europe/London', '2026-10-25', 25],
+    ['Africa/Cairo', '2026-04-24', 23], // the hour lost is the first of the day
+    ['America/Havana', '2026-03-08', 23],
+    ['Australia/Lord_Howe', '2026-10-04', 24], // 23.5 hours long
+    ['Australia/Lord_Howe', '2026-04-05', 25], // 24.5 hours long
+    ['Asia/Kathmandu', '2026-01-01', 24],
+    ['Pacific/Apia', '2011-12-29', 24],
+    ['Pacific/Apia', '2011-12-30', 0], // Samoa skipped this day
+    ['Pacific/Kiritimati', '1994-12-31', 0],
+    ['Pacific/Kwajalein', '1993-08-21', 0],
+    ['Pacific/Kwajalein', '1969-09-30', 47], // lived through twice, less an hour
+  ];
+  for (const [zone, date, hours] of days) {
+    const rows = meetingRows(zone, parseDate(date), [zone, 'UTC']);
+    assert.equal(rows.length, hours, `${zone} ${date}`);
+    // Every row is an hour of that date in that zone, in order, with no instant twice.
+    for (const [i, row] of rows.entries()) {
+      const parts = zoneParts(zone, row.epochMs);
+      assert.equal(`${parts.year}-${String(parts.month).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`, date, `${zone} ${date} row ${i}`);
+      if (i) assert.ok(row.epochMs > rows[i - 1].epochMs, `${zone} ${date} row ${i} is later than the one before`);
+    }
+  }
+  // Lord Howe's short day: 01:00, then 02:30 — there is no 02:00 to show.
+  const lordHowe = meetingRows('Australia/Lord_Howe', parseDate('2026-10-04'), ['Australia/Lord_Howe']).map((row) => zoneParts('Australia/Lord_Howe', row.epochMs));
+  assert.deepEqual(
+    lordHowe.slice(0, 4).map((p) => `${p.hour}:${String(p.minute).padStart(2, '0')}`),
+    ['0:00', '1:00', '2:30', '3:30'],
+  );
+});
+
+test('dates and times typed in other digits are understood', () => {
+  // Browsers without a date picker hand over what was typed, in the keyboard's digits.
+  assert.deepEqual(parseDate('２０２６／７／４'), { year: 2026, month: 7, day: 4 }); // full-width
+  assert.deepEqual(parseDate('٢٠٢٦-٠٣-٢٨'), { year: 2026, month: 3, day: 28 }); // Arabic-Indic
+  assert.deepEqual(parseDate('۲۰۲۶-۰۳-۲۸'), { year: 2026, month: 3, day: 28 }); // Persian
+  assert.deepEqual(parseDate('२०२६-०३-२८'), { year: 2026, month: 3, day: 28 }); // Devanagari
+  assert.deepEqual(parseDate('2026\u221203\u221228'), { year: 2026, month: 3, day: 28 }); // minus signs for hyphens
+  assert.deepEqual(parseTime('١٤:٣٠'), { hour: 14, minute: 30 });
+  assert.deepEqual(parseTime('１４：３０'), { hour: 14, minute: 30 });
+  assert.deepEqual(parseTime('१४:३०'), { hour: 14, minute: 30 });
+  assert.equal(parseDate('٢٠٢٦-٠٢-٣٠'), null); // still no 30 February
+  assert.equal(parseTime('٢٥:٠٠'), null);
+  for (const junk of [undefined, null, 42, {}, [], '']) {
+    assert.equal(parseDate(junk), null);
+    assert.equal(parseTime(junk), null);
+  }
+});
+
+test('Hanoi keeps its own history, and a zone name does not drag in its neighbours', () => {
+  const byId = Object.fromEntries(CITIES.map((c) => [c.id, c]));
+  // The zone table lists Asia/Bangkok for northern Vietnam: Hanoi stayed on
+  // UTC+7 in the years when Saigon kept UTC+8.
+  assert.equal(byId.hanoi.zone, 'Asia/Bangkok');
+  assert.equal(byId['ho-chi-minh'].zone, 'Asia/Ho_Chi_Minh');
+  assert.equal(zoneOffset(byId.hanoi.zone, Date.UTC(1970, 0, 15)), 420);
+  assert.equal(zoneOffset(byId['ho-chi-minh'].zone, Date.UTC(1970, 0, 15)), 480);
+  assert.equal(zoneOffset(byId.hanoi.zone, Date.UTC(2026, 0, 15)), 420);
+  assert.deepEqual(ids('viet').sort(), ['hanoi', 'ho-chi-minh']);
+  // Typing a city finds that city, not every other city filed under its zone.
+  assert.deepEqual(ids('bangkok'), ['bangkok']);
+  assert.deepEqual(ids('kolkata'), ['kolkata']);
+  assert.deepEqual(ids('shanghai'), ['shanghai']);
+  assert.deepEqual(ids('los angeles'), ['los-angeles']);
+  // Places known by their zone's name are still found.
+  assert.deepEqual(ids('calcutta'), ['kolkata']);
+  assert.deepEqual(ids('saigon'), ['ho-chi-minh']);
+  assert.deepEqual(ids('tongatapu'), ['nukualofa']);
+});
+
 // --------------------------------------------------------------- browser ----
 
 const clean = async (locator) => (await locator.innerText()).replace(/\s+/g, ' ').trim();
@@ -452,8 +589,8 @@ test('convert a time between zones, across daylight-saving changes', async () =>
     // A one-off destination that is not on the list, on the next calendar day.
     await page.selectOption('[data-wc="to"]', 'kiritimati');
     assert.equal(await clean(result), '1:00 AM');
-    assert.match(await clean(page.locator('[data-wc="result-date"]')), /Saturday, July 24, 2021 \+1 day/);
-    assert.match(await clean(place('kiritimati')), /1:00 AM Sat, Jul 24 \+1 day/);
+    assert.match(await clean(page.locator('[data-wc="result-date"]')), /Saturday, July 24, 2021 Next day/);
+    assert.match(await clean(place('kiritimati')), /1:00 AM Sat, Jul 24 Next day/);
 
     // 02:30 on 10 March 2024 does not exist in New York.
     await page.selectOption('[data-wc="from"]', 'new-york');
@@ -515,9 +652,12 @@ test('meeting table marks working and waking hours with more than colour', async
     // 13:00 / 08:00: working in London, merely awake in New York.
     assert.equal(await clean(rows.nth(13)), '● 13:00 , working hours ○ 08:00 , awake ○ awake');
     // 03:00 / 22:00 the day before: asleep, and New York is on the previous date.
-    assert.equal(await clean(rows.nth(3)), '– 03:00 , asleep – 22:00\u22121 , asleep');
+    // The small "−1" is for the eye; a screen reader is told "Previous day".
+    assert.equal(await clean(rows.nth(3)), '– 03:00 , asleep – 22:00\u22121 , Previous day, asleep');
     assert.equal(await rows.nth(3).getAttribute('data-all'), 'asleep');
     assert.equal(await rows.nth(3).locator('sup').getAttribute('class'), 'ltr wc-cell__shift');
+    assert.equal(await rows.nth(3).locator('sup').getAttribute('aria-hidden'), 'true');
+    assert.equal(await clean(page.locator('[data-wc="legend-shift"]')), '+1 means the next day and \u22121 the previous day, compared with the first column.');
 
     const summary = await clean(page.locator('[data-wc="meet-summary"]'));
     assert.match(summary, /Everyone is in working hours: 14:00 – 18:00/);
@@ -730,6 +870,430 @@ test('other zones can be added by name, and a renamed zone id is recognised', as
     await page.reload();
     await page.waitForSelector('[data-wc="list"]');
     assert.ok((await cityOrder(page)).includes('Europe/Oslo'));
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+// ------------------------------------------------------- review regressions ----
+
+const statusOf = (page) => page.locator('#tool-world-clock p[role="status"].visually-hidden');
+// How many lines the text of each matching, visible element takes up.
+const lineCounts = (page, selector) =>
+  page.evaluate((sel) => {
+    const counts = [];
+    for (const el of document.querySelectorAll(`#tool-world-clock ${sel}`)) {
+      if (!el.offsetParent) continue;
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const tops = new Set([...range.getClientRects()].filter((rect) => rect.width > 0).map((rect) => Math.round(rect.top)));
+      counts.push([el.textContent, tops.size]);
+    }
+    return counts;
+  }, selector);
+const seed = (site, values) =>
+  site.context.addInitScript((entries) => {
+    if (sessionStorage.getItem('seeded')) return; // once, so that later reloads keep what the tool saved
+    sessionStorage.setItem('seeded', '1');
+    for (const [key, value] of Object.entries(entries)) localStorage.setItem(`benri:world-clock:${key}`, JSON.stringify(value));
+  }, values);
+
+test('day tags say which way the calendar differs, in Arabic too', async () => {
+  const site = await open({ lang: 'ar', contextOptions: { timezoneId: 'Asia/Riyadh' } });
+  try {
+    await site.page.clock.setFixedTime(new Date('2026-03-28T20:30:15Z'));
+    await site.goto('world-clock');
+    const page = site.page;
+    await openConvert(page);
+    const tag = page.locator('[data-wc="result-date"] .wc-tag');
+
+    // Arabic unit formatting writes "يوم" for +1 day and for −1 day alike, so
+    // the tags are worded: Honolulu is on the previous date, Tokyo on the next.
+    await page.fill('[data-wc="date"]', '2026-05-10');
+    await page.fill('[data-wc="time"]', '09:00');
+    await page.selectOption('[data-wc="from"]', 'tokyo');
+    await page.selectOption('[data-wc="to"]', 'honolulu');
+    assert.equal(await clean(tag), 'اليوم السابق');
+    await page.locator('[data-wc="swap"]').click();
+    assert.equal(await page.inputValue('[data-wc="from"]'), 'honolulu');
+    assert.equal(await clean(tag), 'اليوم التالي');
+    assert.equal(await clean(page.locator('[data-wc="elsewhere"] tr[data-place="tokyo"] .wc-tag')), 'اليوم التالي');
+
+    // Two calendar days apart: 23:30 in Pago Pago is 00:30 two days on in Kiritimati.
+    await page.selectOption('[data-wc="from"]', 'pago-pago');
+    await page.selectOption('[data-wc="to"]', 'kiritimati');
+    await page.fill('[data-wc="date"]', '2024-11-03');
+    await page.fill('[data-wc="time"]', '23:30');
+    assert.equal(await clean(tag), 'بعد يومين');
+    await page.locator('[data-wc="swap"]').click();
+    assert.equal(await clean(tag), 'قبل يومين');
+
+    // The clocks themselves keep the everyday words.
+    await viewLabel(page, 0).click();
+    await page.waitForSelector('[data-wc="list"]');
+    assert.equal(await clean(page.locator('[data-city="tokyo"] .wc-tag')), 'غدًا'); // 05:30 on the 29th
+    assert.equal(await page.locator('[data-city="new-york"] .wc-city__day').isVisible(), false); // same date
+
+    await site.goto('world-clock', { lang: 'en' });
+    await openConvert(page);
+    assert.equal(await clean(page.locator('[data-wc="result-date"] .wc-tag')), '2 days earlier');
+    await page.locator('[data-wc="swap"]').click();
+    assert.equal(await clean(page.locator('[data-wc="result-date"] .wc-tag')), '2 days later');
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('older browsers: durations and day tags stay in the language, countries still search', async () => {
+  const site = await open({ contextOptions: { timezoneId: 'Asia/Kathmandu' } });
+  try {
+    // A browser from 2020: no unit formatting, no country names, no generic zone names.
+    await site.context.addInitScript(() => {
+      delete Intl.DisplayNames;
+      delete Intl.ListFormat;
+      delete Intl.supportedValuesOf;
+      const NumberFormat = Intl.NumberFormat;
+      Intl.NumberFormat = function (locales, options) {
+        if (options && (options.style === 'unit' || options.unit || options.signDisplay)) throw new RangeError('not supported');
+        return new NumberFormat(locales, options);
+      };
+      Intl.NumberFormat.prototype = NumberFormat.prototype;
+      Intl.NumberFormat.supportedLocalesOf = NumberFormat.supportedLocalesOf;
+      const DateTimeFormat = Intl.DateTimeFormat;
+      Intl.DateTimeFormat = function (locales, options) {
+        if (options && options.timeZoneName && !['short', 'long'].includes(options.timeZoneName)) throw new RangeError('not supported');
+        return new DateTimeFormat(locales, options);
+      };
+      Intl.DateTimeFormat.prototype = DateTimeFormat.prototype;
+      Intl.DateTimeFormat.supportedLocalesOf = DateTimeFormat.supportedLocalesOf;
+    });
+    await site.page.clock.setFixedTime(new Date('2026-03-28T20:30:15Z'));
+    const page = site.page;
+    const expected = {
+      en: ['9 hr 45 min behind you', 'Yesterday', '2 days later'],
+      ja: ['現在地より 9 時間 45 分遅れ', '昨日', '2日後'],
+      de: ['9 Std. 45 Min. zurück', 'Gestern', '2 Tage später'],
+      ar: ['متأخّرة عنك بمقدار 9 س 45 د', 'أمس', 'بعد يومين'],
+      hi: ['आपसे 9 घं॰ 45 मि॰ पीछे', null, '2 दिन बाद'],
+    };
+    for (const [lang, [behind, yesterday, twoDays]] of Object.entries(expected)) {
+      await site.goto('world-clock', { lang });
+      await viewLabel(page, 0).click();
+      await page.waitForSelector('[data-wc="list"]');
+      const row = await clean(page.locator('[data-city="new-york"]'));
+      assert.ok(row.includes(behind), `${lang}: ${row}`);
+      if (yesterday) assert.equal(await clean(page.locator('[data-city="new-york"] .wc-tag')), yesterday, lang);
+      // English unit names must not leak into other languages ("9 hour 45 minute").
+      if (lang !== 'en') assert.doesNotMatch(await clean(page.locator('[data-wc="list"]')), /\b(hours?|minutes?|days?|hr|min)\b/, lang);
+      // Countries are searched by their English names even without Intl.DisplayNames.
+      await page.fill('[data-wc="search"]', 'japan');
+      assert.equal(await page.locator('[data-wc="results"] button').first().getAttribute('data-place'), 'tokyo', lang);
+      await page.fill('[data-wc="search"]', '');
+
+      await openConvert(page);
+      await page.selectOption('[data-wc="from"]', 'pago-pago');
+      await page.selectOption('[data-wc="to"]', 'kiritimati');
+      await page.fill('[data-wc="date"]', '2024-11-03');
+      await page.fill('[data-wc="time"]', '23:30');
+      assert.equal(await clean(page.locator('[data-wc="result-date"] .wc-tag')), twoDays, lang);
+      assert.doesNotMatch(await clean(page.locator('#tool-world-clock')), /NaN|undefined|Invalid Date|\bnull\b/, lang);
+    }
+    // In English the country is shown as well.
+    await site.goto('world-clock', { lang: 'en' });
+    await viewLabel(page, 0).click();
+    assert.match(await clean(page.locator('[data-city="new-york"] .wc-city__meta')), /^United States · UTC\u22124 · 9 hr 45 min behind you$/);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('screen readers hear results and errors, but nothing on arrival and nothing stale', async () => {
+  const site = await open({ contextOptions: { timezoneId: 'Europe/Berlin' } });
+  try {
+    await site.goto('world-clock');
+    const page = site.page;
+    const status = statusOf(page);
+    const settle = () => page.waitForTimeout(1000); // longer than the wait before an announcement
+
+    // Opening the view, reloading it, changing the clock format or the language is not news.
+    await openConvert(page);
+    await settle();
+    assert.equal(await status.textContent(), '');
+    await page.reload();
+    await page.waitForSelector('[data-wc="date"]');
+    await settle();
+    assert.equal(await status.textContent(), '');
+    await formatLabel(page, 1).click();
+    await settle();
+    assert.equal(await status.textContent(), '');
+    await page.selectOption('#lang-select', 'fr');
+    await page.waitForFunction(() => document.documentElement.lang === 'fr');
+    await page.waitForSelector('[data-wc="date"]');
+    await settle();
+    assert.equal(await status.textContent(), '');
+    await page.selectOption('#lang-select', 'en');
+    await page.waitForFunction(() => document.documentElement.lang === 'en');
+    await page.waitForSelector('[data-wc="date"]');
+
+    // A new answer is announced once, with its date.
+    await page.fill('[data-wc="date"]', '2026-07-01');
+    await page.fill('[data-wc="time"]', '15:00');
+    await page.waitForFunction(() => document.querySelector('#tool-world-clock p[role="status"]').textContent !== '');
+    assert.equal(await status.textContent(), 'New York: Wed, Jul 1, 2026, 09:00 (UTC\u22124)');
+    // A warning about the typed time comes first.
+    await page.selectOption('[data-wc="from"]', 'new-york');
+    await page.selectOption('[data-wc="to"]', 'utc');
+    await page.fill('[data-wc="date"]', '2024-03-10');
+    await page.fill('[data-wc="time"]', '02:30');
+    await page.waitForFunction(() => /does not exist/.test(document.querySelector('#tool-world-clock p[role="status"]').textContent));
+    assert.match(await status.textContent(), /^New York: 02:30 does not exist on this date.*Using 03:30 instead\. UTC: Sun, Mar 10, 2024, 07:30 \(UTC\+0\)$/);
+
+    // An error beside a field is announced too, in place of the old answer.
+    await page.fill('[data-wc="date"]', '1850-06-01');
+    await page.waitForFunction(() => /1900/.test(document.querySelector('#tool-world-clock p[role="status"]').textContent));
+    assert.equal(await status.textContent(), 'Choose a year from 1900 to 2100.');
+    assert.equal(await page.getAttribute('[data-wc="date"]', 'aria-describedby'), 'wc-date-error');
+
+    // Leaving before the announcement is made cancels it.
+    await page.fill('[data-wc="date"]', '2026-07-01');
+    await viewLabel(page, 0).click();
+    await page.waitForSelector('[data-wc="list"]');
+    assert.equal(await status.textContent(), '');
+    await settle();
+    assert.equal(await status.textContent(), '');
+
+    // The search says how many places it found, after typing pauses, not at every key.
+    assert.equal(await page.locator('[data-wc="search-note"]').getAttribute('role'), null);
+    await page.locator('[data-wc="search"]').pressSequentially('tok', { delay: 30 });
+    assert.equal(await status.textContent(), '');
+    await page.waitForFunction(() => document.querySelector('#tool-world-clock p[role="status"]').textContent !== '');
+    assert.equal(await status.textContent(), 'Places found: 1.');
+    await page.fill('[data-wc="search"]', 'zzzz');
+    await page.waitForFunction(() => /zzzz/.test(document.querySelector('#tool-world-clock p[role="status"]').textContent));
+    assert.match(await status.textContent(), /^No city matches “zzzz”/);
+    await page.fill('[data-wc="search"]', 'a');
+    await page.waitForFunction(() => /found/.test(document.querySelector('#tool-world-clock p[role="status"]').textContent));
+    assert.equal(await status.textContent(), 'Places found: 8. More places match. Keep typing to narrow the list.');
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('damaged saved data falls back to a clean start', async () => {
+  const site = await open({ contextOptions: { timezoneId: 'Europe/Berlin' } });
+  try {
+    const now = Date.parse('2026-03-28T20:30:15Z');
+    await site.page.clock.setFixedTime(new Date(now));
+    await seed(site, {
+      view: 'convert',
+      // Not ids, a zone with its sign reversed, the wrong letter case, a repeat.
+      cities: ['constructor', '__proto__', 5, null, { a: 1 }, 'x/y', 'Etc/GMT+5', 'local', 'tokyo', 'tokyo', '../../etc', 'europe/oslo', 'Europe/Oslo'],
+      // A date and a time that cannot be, and a choice that belongs to another time.
+      convert: { from: 'tokyo', to: 'new-york', date: '2026-02-30', time: '25:99', later: true, at: now },
+    });
+    await site.goto('world-clock');
+    const page = site.page;
+    await page.waitForSelector('[data-wc="date"]');
+    // The boxes open on now in the chosen zone, with no error messages.
+    assert.equal(await page.inputValue('[data-wc="date"]'), '2026-03-29');
+    assert.equal(await page.inputValue('[data-wc="time"]'), '05:30');
+    assert.equal(await page.locator('#wc-date-error').isVisible(), false);
+    assert.equal(await page.locator('#wc-time-error').isVisible(), false);
+    assert.equal(await page.locator('[data-wc="notice"]').isVisible(), false);
+    assert.equal(await clean(page.locator('[data-wc="result"]')), '4:30 PM');
+    assert.doesNotMatch(await clean(page.locator('#tool-world-clock')), /NaN|undefined|Invalid Date|\bnull\b|\[object/);
+
+    // "Use the second one" does not stick to a time that happens only once.
+    await page.selectOption('[data-wc="from"]', 'new-york');
+    await page.selectOption('[data-wc="to"]', 'utc');
+    await page.fill('[data-wc="date"]', '2024-11-03');
+    await page.fill('[data-wc="time"]', '01:30');
+    await page.locator('[data-wc="later"]').check();
+    assert.equal(await clean(page.locator('[data-wc="result"]')), '6:30 AM');
+    await page.reload();
+    await page.waitForSelector('[data-wc="date"]');
+    assert.equal(await clean(page.locator('[data-wc="result"]')), '6:30 AM'); // a real choice survives a reload
+    assert.equal(await page.locator('[data-wc="later"]').isChecked(), true);
+
+    await viewLabel(page, 0).click();
+    await page.waitForSelector('[data-wc="list"]');
+    assert.deepEqual(await cityOrder(page), ['tokyo', 'Europe/Oslo']);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('a device set to a bare offset shows the offset, not a name with the sign reversed', async () => {
+  // "Etc/GMT+12" is twelve hours BEHIND UTC; printing that name beside "UTC−12" reads as a contradiction.
+  const site = await open({ contextOptions: { timezoneId: 'Etc/GMT+12' } });
+  try {
+    await site.page.clock.setFixedTime(new Date('2026-01-15T12:00:00Z'));
+    await site.goto('world-clock');
+    const page = site.page;
+    assert.equal(await clean(page.locator('[data-wc="local-time"]')), '12:00:00 AM');
+    assert.equal(await clean(page.locator('[data-wc="local-offset"]')), 'UTC\u221212');
+    assert.equal(await page.locator('[data-wc="local-zone"]').count(), 0);
+    assert.doesNotMatch(await clean(page.locator('#tool-world-clock')), /Etc|GMT\+12/);
+    assert.match(await clean(page.locator('[data-city="tokyo"] .wc-city__meta')), /UTC\+9 · 21 hr ahead of you/);
+    assert.equal(await clean(page.locator('[data-city="tokyo"] .wc-city__time')), '9:00 PM'); // still the 15th there
+    assert.equal(await page.locator('[data-city="tokyo"] .wc-city__day').isVisible(), false);
+    await openConvert(page);
+    assert.equal(await page.locator('[data-wc="from"] option:checked').innerText(), 'Your time (UTC\u221212)');
+    assert.equal(await clean(page.locator('[data-wc="result"]')), '7:00 AM'); // New York
+    assert.doesNotMatch(await clean(page.locator('#tool-world-clock')), /Etc|GMT\+12/);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('phones: figures stay with their units, dates stay whole, the big clock stays on one line', async () => {
+  const site = await open({ viewport: { width: 320, height: 740 }, contextOptions: { timezoneId: 'Asia/Kathmandu', hasTouch: true, isMobile: true } });
+  try {
+    await site.page.clock.setFixedTime(new Date('2026-03-28T20:30:15Z'));
+    const page = site.page;
+    const oneLine = async (selector, label, { atLeast = 1 } = {}) => {
+      const counts = await lineCounts(page, selector);
+      assert.ok(counts.length >= atLeast, `${label}: nothing matches ${selector}`);
+      for (const [text, lines] of counts) assert.equal(lines, 1, `${label}: "${text}" (${selector}) is on ${lines} lines`);
+    };
+    for (const lang of ['de', 'hi', 'ar', 'ko', 'ja']) {
+      for (const width of [320, 360, 390]) {
+        const label = `${lang} ${width}`;
+        await page.setViewportSize({ width, height: 740 });
+        await site.goto('world-clock', { lang });
+        await viewLabel(page, 0).click();
+        await page.waitForSelector('[data-wc="list"]');
+        assert.ok((await sideways(page)) <= 0, `${label}: clocks view scrolls sideways`);
+        await oneLine('[data-wc="local-time"]', label);
+        await oneLine('.wc-city__time', label, { atLeast: 4 });
+        await oneLine('.wc-nobr', label, { atLeast: 4 }); // "9 Std. 45 Min.", "5 घं॰ 45 मि॰"
+        await oneLine('.wc-city__meta .ltr', label, { atLeast: 4 }); // "UTC+5:45"
+        await oneLine('.wc-city__date', label);
+        await oneLine('.wc-tag', label);
+
+        await openConvert(page);
+        await page.selectOption('[data-wc="from"]', 'lord-howe');
+        await page.selectOption('[data-wc="to"]', 'pago-pago');
+        await page.fill('[data-wc="date"]', '2024-03-10');
+        await page.fill('[data-wc="time"]', '06:00'); // still the 9th in London, New York and Pago Pago
+        assert.ok((await sideways(page)) <= 0, `${label}: convert view scrolls sideways`);
+        await oneLine('[data-wc="result"]', label);
+        await oneLine('.wc-strong', label, { atLeast: 5 });
+        await oneLine('.wc-when__date', label, { atLeast: 5 }); // "So., 10. März"
+        await oneLine('.wc-tag', label, { atLeast: 3 });
+        await viewLabel(page, 0).click();
+      }
+    }
+
+    // A tablet in Korean: "오전 5:30:15" used to break after "오전".
+    await page.setViewportSize({ width: 768, height: 1024 });
+    await site.goto('world-clock', { lang: 'ko' });
+    await page.waitForSelector('[data-wc="list"]');
+    await oneLine('[data-wc="local-time"]', 'ko 768');
+
+    // Text size doubled on the narrowest phone: no sideways scroll, the clock
+    // still whole, and the city names not squeezed to a letter per line.
+    await page.setViewportSize({ width: 320, height: 740 });
+    for (const lang of ['en', 'de', 'ar', 'ja']) {
+      await site.goto('world-clock', { lang });
+      await page.evaluate(() => {
+        document.documentElement.style.fontSize = '200%';
+      });
+      await page.waitForSelector('[data-wc="list"]');
+      assert.ok((await sideways(page)) <= 0, `${lang}: scrolls sideways with text doubled`);
+      await oneLine('[data-wc="local-time"]', `${lang} doubled`);
+      await oneLine('.wc-nobr', `${lang} doubled`, { atLeast: 4 });
+      const widths = await page.locator('.wc-city__info').evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().width)));
+      for (const width of widths) assert.ok(width >= 180, `${lang}: a city's name has ${width}px with text doubled`);
+      const outside = await page.locator('.wc-city__actions button').evaluateAll((buttons) => {
+        const panel = buttons[0].closest('.panel').getBoundingClientRect();
+        return buttons.filter((b) => b.getBoundingClientRect().right > panel.right + 0.5 || b.getBoundingClientRect().left < panel.left - 0.5).length;
+      });
+      assert.equal(outside, 0, `${lang}: buttons outside their panel with text doubled`);
+    }
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('a full list says so and stops offering to add', async () => {
+  const site = await open({ contextOptions: { timezoneId: 'Europe/Berlin' } });
+  try {
+    const full = CITIES.slice(0, 40).map((city) => city.id);
+    const extra = CITIES[45];
+    await seed(site, { cities: full });
+    await site.goto('world-clock');
+    const page = site.page;
+    assert.equal(await page.locator('[data-wc="list"] > li').count(), 40);
+    assert.equal(await clean(page.locator('[data-wc="search-note"]')), 'Your list is full (40 places). Remove one to add another.');
+    await page.fill('[data-wc="search"]', extra.names.en);
+    const button = page.locator(`[data-wc="results"] button[data-place="${extra.id}"]`);
+    assert.equal(await button.isDisabled(), true);
+    await page.locator('[data-wc="search"]').press('Enter');
+    assert.equal(await page.locator('[data-wc="list"] > li').count(), 40);
+    assert.match(await clean(page.locator('[data-wc="search-note"]')), /^Your list is full/);
+
+    // Room again after removing one.
+    await page.locator(`[data-city="${full[0]}"] [data-act="remove"]`).click();
+    assert.equal(await clean(page.locator('[data-wc="search-note"]')), '');
+    assert.equal(await button.isDisabled(), false);
+    await button.click();
+    assert.equal((await cityOrder(page)).at(-1), extra.id);
+    assert.match(await clean(page.locator('[data-wc="search-note"]')), /^Your list is full/);
+    assert.equal(await sideways(page), 0);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('a day the calendar skipped: the notice names the day used, and the tables agree', async () => {
+  const site = await open({ contextOptions: { timezoneId: 'Europe/Berlin' } });
+  try {
+    await site.page.clock.setFixedTime(new Date('2026-01-15T12:00:00Z'));
+    await site.goto('world-clock');
+    const page = site.page;
+    await openConvert(page);
+    const notice = page.locator('[data-wc="notice"]');
+    const place = (id) => page.locator(`[data-wc="elsewhere"] tr[data-place="${id}"] td`);
+
+    // Samoa went from 29 December 2011 straight to the 31st.
+    await page.selectOption('[data-wc="from"]', 'apia');
+    await page.selectOption('[data-wc="to"]', 'utc');
+    await page.fill('[data-wc="date"]', '2011-12-30');
+    await page.fill('[data-wc="time"]', '12:00');
+    assert.match(await clean(notice), /Apia: 12:00 PM does not exist on this date.*Using Sat, Dec 31, 2011, 12:00 PM instead\./);
+    assert.equal(await clean(page.locator('[data-wc="result"]')), '10:00 PM');
+    assert.match(await clean(page.locator('[data-wc="result-date"]')), /Friday, December 30, 2011 Previous day/);
+    assert.match(await clean(place('apia')), /12:00 PM Sat, Dec 31/);
+    assert.match(await clean(place('utc')), /10:00 PM Fri, Dec 30 Previous day/);
+    // The hour table shows the day that was used, and its noon row says the same as the answer.
+    assert.equal(await page.locator('.wc-meet tbody tr').count(), 24);
+    assert.match(await clean(page.locator('[data-wc="meet"]')), /each hour of Saturday, December 31, 2011/);
+    assert.equal(await clean(page.locator('.wc-meet tbody tr').nth(12).locator('th')), '● 12:00 PM , working hours');
+    assert.equal(await clean(page.locator('.wc-meet tbody tr').nth(12).locator('td').first()), '– 10:00 PM\u22121 , Previous day, asleep');
+
+    // Clocks that jump at midnight: 23:30 becomes 00:30 on the next date.
+    await page.selectOption('[data-wc="from"]', 'nuuk');
+    await page.fill('[data-wc="date"]', '2026-03-28');
+    await page.fill('[data-wc="time"]', '23:30');
+    assert.match(await clean(notice), /Nuuk: 11:30 PM does not exist on this date.*Using Sun, Mar 29, 2026, 12:30 AM instead\./);
+    assert.equal(await clean(page.locator('[data-wc="result"]')), '1:30 AM');
+    assert.equal(await page.locator('.wc-meet tbody tr').count(), 23); // the typed date, an hour short
+
+    // An ordinary skipped hour keeps the short form.
+    await page.selectOption('[data-wc="from"]', 'lord-howe');
+    await page.fill('[data-wc="date"]', '2026-10-04');
+    await page.fill('[data-wc="time"]', '02:15');
+    assert.match(await clean(notice), /Using 2:45 AM instead\./);
+    assert.equal(await clean(page.locator('[data-wc="result"]')), '3:45 PM'); // 3 October, UTC
     assert.deepEqual(site.errors, []);
   } finally {
     await site.close();

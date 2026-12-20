@@ -44,6 +44,9 @@ import {
   volumeToGain,
   reviveSettings,
   inspectEngine,
+  MAX_STOPWATCH_MS,
+  calendarDaysApart,
+  whenText,
 } from '../tools/timer/tool.js';
 
 const SECOND = 1000;
@@ -420,7 +423,11 @@ test('strings: every language has its own words and keeps the placeholders usabl
     const s = strings[lang];
     assert.ok(s.name && s.description && s.keywords, lang);
     assert.ok(s.keywords.split(',').length >= 5, `${lang} keywords`);
-    for (const key of ['endsAt', 'finishedAt']) assert.match(s[key], /\{time\}/, `${lang}.${key}`);
+    for (const key of ['endsAt', 'finishedAt', 'endsOn', 'finishedOn']) assert.match(s[key], /\{time\}/, `${lang}.${key}`);
+    // What is still to come and what is over must not read the same.
+    assert.notEqual(s.endsAt, s.finishedAt, lang);
+    assert.notEqual(s.endsOn, s.finishedOn, lang);
+    assert.match(s.minutesShort, /\{n\}/, lang);
     assert.match(s.lapN, /\{n\}/, lang);
     assert.match(s.saidLap, /\{n\}.*\{time\}/, lang);
     // Pause and the shared word for "stop" must not be the same button label twice.
@@ -431,6 +438,100 @@ test('strings: every language has its own words and keeps the placeholders usabl
       // Not left in English (French "Pause", "Volume" and "Total" really are the same words).
       for (const key of ['timeUp', 'timeLeft', 'stopAlarm', 'keepOpenHint', 'noLaps', 'notifyBlocked', 'quickStart', 'addMinute']) {
         assert.notEqual(s[key], strings.en[key], `${lang}.${key}`);
+      }
+    }
+  }
+});
+
+// ------------------------------------------------- found in review: pure --
+
+test('damaged saved data: a finish time that is no date, a stopwatch time beyond any clock', () => {
+  const now = 1_700_000_000_000;
+  const done = { status: 'done', set: 300000, total: 300000, endAt: 0, remaining: 0, finishedAt: now - 5000, seen: false };
+  assert.equal(reviveTimer(done, now).finishedAt, now - 5000);
+  // Nothing has finished in the future, and 1e300 is not a date at all: such a
+  // number used to reach the page as "Finished at Invalid Date".
+  for (const finishedAt of [now + 1, now + 86400000, 8.64e15 + 5, 1e300, Number.MAX_VALUE]) {
+    const back = reviveTimer({ ...done, finishedAt }, now);
+    assert.deepEqual([back.status, back.finishedAt, back.seen], ['done', now, false], String(finishedAt));
+    assert.ok(Number.isFinite(new Date(back.finishedAt).getTime()), String(finishedAt));
+  }
+  for (const finishedAt of [-1, NaN, Infinity, '5', null, undefined]) {
+    assert.equal(reviveTimer({ ...done, finishedAt }, now).status, 'idle', String(finishedAt));
+  }
+  assert.equal(reviveTimer({ ...done, finishedAt: 0 }, now).finishedAt, 0); // 1970 is a date; it is shown as one
+
+  // The stopwatch stops at 9999:59:59.99 (about 14 months) instead of growing
+  // without end; a saved time beyond that is not one this tool wrote.
+  assert.equal(MAX_STOPWATCH_MS, 35999999990);
+  assert.equal(formatStopwatch(MAX_STOPWATCH_MS), '9999:59:59.99');
+  assert.equal(swElapsed({ status: 'running', startedAt: 0, accumulated: 0, laps: [] }, now), MAX_STOPWATCH_MS);
+  assert.equal(swElapsed({ status: 'stopped', startedAt: 0, accumulated: 1e15, laps: [] }, now), MAX_STOPWATCH_MS);
+  assert.equal(swStop({ status: 'running', startedAt: 0, accumulated: 0, laps: [] }, now).accumulated, MAX_STOPWATCH_MS);
+  for (const accumulated of [MAX_STOPWATCH_MS + 1, 1e15, 1e308, Number.MAX_VALUE]) {
+    assert.deepEqual(reviveStopwatch({ status: 'stopped', startedAt: 0, accumulated, laps: [1000] }, now), createStopwatch(), String(accumulated));
+  }
+  assert.equal(reviveStopwatch({ status: 'stopped', startedAt: 0, accumulated: MAX_STOPWATCH_MS, laps: [] }, now).accumulated, MAX_STOPWATCH_MS);
+  // "Running since 1970" is kept, and reads as the largest time there is.
+  const ancient = reviveStopwatch({ status: 'running', startedAt: 0, accumulated: 0, laps: [] }, now);
+  assert.equal(formatStopwatch(swElapsed(ancient, now)), '9999:59:59.99');
+  assert.equal(formatStopwatch(swElapsed(ancient, now)).length, 13); // the widest read-out the page has to fit
+
+  // Laps are whole hundredths, as swLap() stores them. Anything finer would
+  // make the lap times in the table stop adding up to the totals beside them.
+  const laps = reviveStopwatch({ status: 'stopped', startedAt: 0, accumulated: 5000, laps: [1234.5, 2999, 4000.9, 6000] }, now).laps;
+  assert.deepEqual(laps, [1230, 2990, 4000]);
+  const rows = lapRows(laps);
+  assert.deepEqual(rows.map((row) => formatStopwatch(row.lap)), ['00:01.01', '00:01.76', '00:01.23']);
+  assert.equal(rows.reduce((sum, row) => sum + row.lap, 0), 4000);
+});
+
+test('"ends at" wording: a time today, a weekday within a week, a full date after that', () => {
+  const at = (...args) => new Date(...args).getTime(); // local time, as the page sees it
+  assert.equal(calendarDaysApart(at(2026, 2, 1, 0, 0), at(2026, 2, 1, 23, 59, 59)), 0);
+  assert.equal(calendarDaysApart(at(2026, 2, 1, 23, 59, 59), at(2026, 2, 2, 0, 0, 1)), 1); // two seconds, but tomorrow
+  assert.equal(calendarDaysApart(at(2026, 2, 2, 0, 0, 1), at(2026, 2, 1, 23, 59, 59)), 1); // either way round
+  assert.equal(calendarDaysApart(at(2026, 1, 8, 9), at(2026, 2, 1, 9)), 21);
+  assert.equal(calendarDaysApart(at(2025, 11, 31, 23), at(2026, 0, 1, 1)), 1); // across New Year
+  assert.equal(calendarDaysApart(at(2024, 1, 28, 12), at(2024, 2, 1, 12)), 2); // across 29 February
+  assert.equal(calendarDaysApart(at(2026, 2, 28, 12), at(2026, 2, 30, 12)), 2); // across a clock change, where there is one
+
+  const speak = (lang) => (key, vars) => strings[lang][key].replace(/\{(\w+)\}/g, (whole, name) => vars[name]);
+  const formats = (locale) => ({ date: (value, options) => new Intl.DateTimeFormat(locale, options).format(value) });
+  const say = (lang, locale, kind, when, now) => whenText(speak(lang), formats(locale), kind, when, now).replace(/[\u2068\u2069]/g, '').replace(/\s/g, ' ');
+  const now = at(2026, 2, 1, 9, 0); // Sunday 1 March 2026, 09:00
+
+  assert.equal(say('en', 'en', 'ends', at(2026, 2, 1, 14, 32), now), 'Ends at 2:32 PM');
+  assert.equal(say('en', 'en', 'ends', at(2026, 2, 2, 1, 5), now), 'Ends Mon 1:05 AM'); // not "Ends at Mon 1:05 AM"
+  assert.equal(say('en', 'en', 'ends', at(2026, 2, 5, 12, 59), now), 'Ends Thu 12:59 PM'); // the longest timer: 99:59:59
+  assert.equal(say('en', 'en', 'finished', at(2026, 2, 1, 8, 59), now), 'Finished at 8:59 AM');
+  assert.equal(say('en', 'en', 'finished', at(2026, 1, 28, 23, 10), now), 'Finished Sat 11:10 PM');
+  assert.equal(say('en', 'en', 'finished', at(2026, 1, 23, 9, 0), now), 'Finished Mon 9:00 AM'); // six days ago: still only one such Monday
+  // A week or more ago the weekday alone would be taken for this week's.
+  assert.equal(say('en', 'en', 'finished', at(2026, 1, 22, 9, 0), now), 'Finished Feb 22, 2026, 9:00 AM');
+  assert.equal(say('en', 'en', 'finished', at(2025, 10, 30, 18, 45), now), 'Finished Nov 30, 2025, 6:45 PM');
+
+  // No preposition made for a clock time lands in front of a weekday.
+  assert.equal(say('de', 'de', 'ends', at(2026, 2, 1, 14, 32), now), 'Endet um 14:32');
+  assert.equal(say('de', 'de', 'ends', at(2026, 2, 4, 1, 5), now), 'Endet: Mi., 01:05');
+  assert.match(say('de', 'de', 'finished', at(2026, 1, 8, 9, 0), now), /^Abgelaufen: 8\. Feb\. 2026,? 0?9:00$/);
+  assert.equal(say('fr', 'fr', 'ends', at(2026, 2, 1, 14, 32), now), 'Fin à 14:32');
+  assert.equal(say('fr', 'fr', 'ends', at(2026, 2, 4, 1, 5), now), 'Fin : mer. 01:05');
+  assert.equal(say('ar', 'ar-u-nu-latn', 'finished', at(2026, 2, 1, 8, 59), now), 'انتهى في 8:59 ص');
+  assert.equal(say('ar', 'ar-u-nu-latn', 'finished', at(2026, 1, 28, 8, 59), now), 'انتهى: السبت 8:59 ص');
+  assert.equal(say('ja', 'ja', 'ends', at(2026, 2, 1, 14, 32), now), '14:32 に終了予定');
+  assert.equal(say('ja', 'ja', 'finished', at(2026, 1, 8, 9, 0), now), '2026年2月8日 9:00 に終了しました');
+  assert.equal(say('ko', 'ko', 'finished', at(2026, 2, 1, 8, 59), now), '오전 8:59에 종료됨');
+  assert.equal(say('hi', 'hi-u-nu-latn', 'ends', at(2026, 2, 1, 14, 32), now), '2:32 pm पर खत्म होगा');
+
+  // The time is wrapped in isolates in every case, so it stays in one piece
+  // inside a right-to-left sentence; and nothing is ever "Invalid Date".
+  for (const lang of LANG_CODES) {
+    for (const kind of ['ends', 'finished']) {
+      for (const when of [at(2026, 2, 1, 14, 32), at(2026, 2, 3, 14, 32), at(2026, 0, 3, 14, 32)]) {
+        const text = whenText(speak(lang), formats(lang), kind, when, now);
+        assert.match(text, /\u2068[^\u2068\u2069]*\d{1,2}:\d{2}[^\u2068\u2069]*\u2069/, `${lang} ${kind}`);
+        assert.doesNotMatch(text, /Invalid|undefined|\{|\}/, `${lang} ${kind}`);
       }
     }
   }
@@ -706,7 +807,12 @@ test('timer: keeps running on other pages — title, one alarm, a way to stop it
     await hop(page, 'text-counter', '#tool-text-counter textarea');
     const banner = page.locator('.tm-banner');
     await banner.waitFor({ timeout: 20000 });
-    assert.equal(await banner.getAttribute('role'), 'alert');
+    // The words are the alert; the bar around them is a region named by its
+    // title, and the buttons are not part of what is read out.
+    assert.equal(await banner.getAttribute('role'), 'region');
+    assert.equal(await page.getByRole('region', { name: 'Time is up' }).count(), 1);
+    assert.match(await clean(banner.locator('[role="alert"]')), /^Time is up Finished at \d{1,2}:\d{2} [AP]M$/);
+    assert.equal(await banner.locator('[role="alert"] :is(button, a)').count(), 0);
     assert.match(await clean(banner), /^Time is up Finished at \d{1,2}:\d{2} [AP]M Stop alarm Open timer$/);
     assert.equal(await banner.locator('a').getAttribute('href'), '#/timer');
     assert.equal(await page.title(), 'Time is up · Text counter — Benri');
@@ -802,7 +908,7 @@ test('timer: time is up while the stopwatch is showing — nothing moves, a bar 
     await page.keyboard.press('Enter');
     assert.equal(await page.locator('.tm-laps tbody tr').count(), 1);
     // The alarm rings, and the bar at the bottom says why and how to stop it.
-    assert.equal(await banner.getAttribute('role'), 'alert');
+    assert.equal(await clean(banner.locator('[role="alert"]')), 'Time is up Finished at 9:00 AM');
     assert.match(await clean(banner), /^Time is up Finished at 9:00 AM Stop alarm Open timer$/);
     assert.equal(await page.title(), `Time is up · ${BASE_TITLE}`);
     let e = await engine(page);
@@ -1131,7 +1237,7 @@ test('time boxes: empty, invalid, more than 59, fractions and huge values', asyn
     assert.equal(await state(page), 'running');
     assert.match(await tm(page, 'display').innerText(), /^99:59:5\d$/);
     assert.equal(await tm(page, 'add').isDisabled(), true); // nothing can be added to the maximum
-    assert.match(await clean(tm(page, 'meta')), /^Ends at [A-Z][a-z]{2},? \d{1,2}:\d{2} [AP]M$/); // days away: the weekday is given
+    assert.match(await clean(tm(page, 'meta')), /^Ends [A-Z][a-z]{2},? \d{1,2}:\d{2} [AP]M$/); // days away: the weekday is given, without "at"
     await tm(page, 'reset').click();
 
     // A preset wipes out a half-typed mistake.
@@ -1666,7 +1772,7 @@ test('the countdown, the laps and the settings survive a language switch', async
     assert.equal(await state(page), 'running');
     assert.equal(await tm(page, 'display').innerText(), '24:50');
     assert.equal(await clean(page.locator('#tool-timer .tm-status').first()), '残り時間');
-    assert.equal(await clean(tm(page, 'meta')), '9:25 に終了');
+    assert.equal(await clean(tm(page, 'meta')), '9:25 に終了予定');
     assert.equal(await tm(page, 'go').innerText(), '一時停止');
     assert.equal(await tm(page, 'sound').isChecked(), false);
     assert.equal((await engine(page)).views, 1);
@@ -1972,6 +2078,761 @@ test('Arabic: right-to-left layout, the alarm bar on another page, clock times i
     assert.equal((await engine(page)).ringing, true);
     assert.equal(await count(page, '__loops'), 1);
     await tm(page, 'stop-alarm').click();
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+// =========================================================== found in review ==
+
+const saved = (page, key) => page.evaluate((k) => localStorage.getItem(`benri:timer:${k}`), key);
+const DAY = 24 * HOUR;
+const JUNK = /Invalid Date|NaN|undefined|Infinity|\bnull\b|e\+\d/;
+
+test('damaged saved data on the page: no "Invalid Date", no endless read-out, nothing thrown', async () => {
+  const site = await setup({ viewport: { width: 360, height: 740 } });
+  const { page } = site;
+  const done = { status: 'done', set: 300000, total: 300000, endAt: 0, remaining: 0, finishedAt: 0, seen: true };
+  const watch = { status: 'stopped', startedAt: 0, accumulated: 0, laps: [] };
+  // Clears what is saved, writes one damaged entry and loads the page again.
+  const reloadWith = async (entries) => {
+    await page.evaluate((list) => {
+      localStorage.clear();
+      for (const [key, raw] of list) localStorage.setItem(`benri:timer:${key}`, raw);
+    }, Object.entries(entries));
+    await page.reload();
+    await page.waitForSelector('[data-tm="display"]', { state: 'attached' });
+  };
+  const sound = async (what) => {
+    assert.doesNotMatch(await clean(page.locator('#tool-timer')), JUNK, what);
+    assert.doesNotMatch(await page.title(), JUNK, what);
+    assert.ok((await sideways(page)) <= 0, `${what}: the page scrolls sideways`);
+  };
+  try {
+    const now = Date.now();
+    for (const [what, value, wantState, wantText] of [
+      ['a finish time that is no date', { ...done, finishedAt: 1e300 }, 'done', '00:00'],
+      ['a finish time past the last date there is', { ...done, finishedAt: 8.64e15 + 5 }, 'done', '00:00'],
+      ['a finish time next year', { ...done, finishedAt: now + 365 * DAY }, 'done', '00:00'],
+      ['a negative finish time', { ...done, finishedAt: -5 }, 'idle', '05:00'],
+      ['an end time that is no date', { ...done, status: 'running', endAt: 1e300 }, 'idle', '05:00'],
+      ['an impossible total', { ...done, status: 'running', total: 1e300, endAt: now + HOUR }, 'idle', '05:00'],
+      ['an impossible time left', { ...done, status: 'paused', remaining: 1e300 }, 'idle', '05:00'],
+      ['an impossible duration', { ...done, status: 'idle', set: 1e300 }, 'idle', '99:59:59'],
+      ['words where numbers belong', { status: 'done', set: '5', total: '300000', endAt: null, remaining: [], finishedAt: {}, seen: 'no' }, 'idle', '05:00'],
+      ['half a saved timer', '{"status":"runn', 'idle', '05:00'],
+    ]) {
+      await reloadWith({ timer: typeof value === 'string' ? value : JSON.stringify(value) });
+      assert.equal(await state(page), wantState, what);
+      assert.equal(await tm(page, 'display').innerText(), wantText, what);
+      // "Finished at Invalid Date" is what the first three used to say.
+      if (wantState === 'done') assert.match(await clean(tm(page, 'meta')), /^Finished at \d{1,2}:\d{2} [AP]M$/, what);
+      await sound(what);
+    }
+
+    for (const [what, value, wantText, wantLaps] of [
+      // Used to be a read-out of 300 digits, and a page 5,000 px wide.
+      ['a stopwatch time no clock can show', { ...watch, accumulated: 1e308 }, /^00:00\.00$/, 0],
+      ['a stopwatch time of thirty thousand years', { ...watch, accumulated: 1e15, laps: [1e14] }, /^00:00\.00$/, 0],
+      ['the longest stopwatch time there is', { ...watch, accumulated: MAX_STOPWATCH_MS, laps: [MAX_STOPWATCH_MS] }, /^9999:59:59\.99$/, 1],
+      ['a stopwatch running since 1970', { ...watch, status: 'running', laps: [1234.5] }, /^9999:59:59\.99$/, 1],
+      ['a stopwatch start time that is no date', { ...watch, status: 'running', startedAt: 1e300 }, /^00:0\d\.\d\d$/, 0],
+    ]) {
+      await reloadWith({ stopwatch: JSON.stringify(value), mode: '"stopwatch"' });
+      assert.match(await tm(page, 'watch-display').innerText(), wantText, what);
+      assert.equal(await page.locator('.tm-laps tbody tr').count(), wantLaps, what);
+      // A lap saved with more than hundredths is shown as the hundredths it holds.
+      if (value.laps[0] === 1234.5) assert.equal(await clean(page.locator('.tm-laps tbody tr td').first()), '00:01.23');
+      const fits = await tm(page, 'watch-display').evaluate((el) => {
+        const panel = el.closest('.panel').getBoundingClientRect();
+        const box = el.getBoundingClientRect();
+        return box.left >= panel.left && box.right <= panel.right && el.scrollWidth <= el.clientWidth;
+      });
+      assert.ok(fits, `${what}: the read-out spills out of its panel`);
+      await sound(what);
+    }
+
+    // Settings and the remembered side of the page.
+    await reloadWith({ settings: JSON.stringify({ sound: 'yes', volume: 1e300, vibrate: null, notify: 5, wake: [] }), mode: '"neither"' });
+    assert.equal(await tm(page, 'timer-view').isVisible(), true);
+    assert.equal(await tm(page, 'sound').isChecked(), true);
+    assert.equal(await tm(page, 'volume').inputValue(), '100');
+    assert.equal(await tm(page, 'volume').getAttribute('aria-valuetext'), '100%');
+    await sound('damaged settings');
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('a finished timer found again days or weeks later says which day it ended', async () => {
+  const site = await setup({ clock: true });
+  const { page } = site;
+  const finished = (finishedAt, seen = true) => JSON.stringify({ status: 'done', set: 300000, total: 300000, endAt: 0, remaining: 0, finishedAt, seen });
+  const reloadWith = async (raw, selector = '[data-tm="display"]') => {
+    await page.evaluate((text) => {
+      localStorage.setItem('benri:timer:timer', text);
+      localStorage.setItem('benri:timer:wake', 'true');
+    }, raw);
+    await page.reload();
+    await page.waitForSelector(selector);
+  };
+  try {
+    // It is Sunday 1 March 2026, just after 09:00.
+    for (const [ago, wanted] of [
+      [MINUTE, 'Finished at 8:59 AM'],
+      [9 * HOUR + MINUTE, 'Finished Sat 11:59 PM'], // nine hours ago, but yesterday
+      [DAY, 'Finished Sat 9:00 AM'],
+      [6 * DAY, 'Finished Mon 9:00 AM'],
+      // From a week on, "Sun 9:00 AM" would be taken for this morning.
+      [7 * DAY, 'Finished Feb 22, 2026, 9:00 AM'],
+      [21 * DAY, 'Finished Feb 8, 2026, 9:00 AM'],
+      [400 * DAY, 'Finished Jan 25, 2025, 9:00 AM'],
+    ]) {
+      await reloadWith(finished(T0 - ago));
+      assert.equal(await clean(tm(page, 'meta')), wanted);
+    }
+    // Still in one piece inside a right-to-left sentence.
+    assert.match(await tm(page, 'meta').innerText(), /\u2068Jan 25, 2025, 9:00\sAM\u2069/);
+
+    // The wording follows the calendar while the page stays open overnight.
+    await reloadWith(finished(T0));
+    assert.equal(await clean(tm(page, 'meta')), 'Finished at 9:00 AM');
+    await page.clock.fastForward(15 * HOUR); // 00:00:10 on Monday
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    assert.equal(await clean(tm(page, 'meta')), 'Finished Sun 9:00 AM');
+
+    // The bar on another page gives the date as well, and stays quiet.
+    await hop(page, 'text-counter', '#tool-text-counter textarea');
+    await reloadWith(finished(T0 - 21 * DAY, false), '.tm-banner');
+    assert.equal(await clean(page.locator('.tm-banner')), 'Time is up Finished Feb 8, 2026, 9:00 AM Close Open timer');
+    assert.equal(await count(page, '__loops'), 0);
+    assert.ok((await sideways(page)) <= 0);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+// A browser from 2020-21 (Safari before 14.1, for one): no unit formatting,
+// no list formatting, no screen wake lock, no notifications.
+function oldBrowser() {
+  const NumberFormat = Intl.NumberFormat;
+  Intl.NumberFormat = function OldNumberFormat(locales, options) {
+    if (options && (options.style === 'unit' || options.unit)) throw new RangeError('style must be either "decimal", "percent", or "currency"');
+    return new NumberFormat(locales, options);
+  };
+  Intl.NumberFormat.prototype = NumberFormat.prototype;
+  Intl.NumberFormat.supportedLocalesOf = NumberFormat.supportedLocalesOf;
+  delete Intl.ListFormat;
+  delete Intl.Segmenter;
+  delete Navigator.prototype.wakeLock;
+  delete window.Notification;
+}
+
+test('an older browser: the presets are worded in each language, never "5 minute"', async () => {
+  const site = await setup({ init: [oldBrowser], viewport: { width: 360, height: 740 } });
+  const { page } = site;
+  try {
+    assert.equal(await page.evaluate(() => { try { return new Intl.NumberFormat('en', { style: 'unit', unit: 'minute' }).format(5); } catch { return 'unsupported'; } }), 'unsupported');
+    const seen = new Set();
+    for (const lang of LANG_CODES) {
+      await page.evaluate(() => localStorage.clear());
+      await site.goto('timer', { lang });
+      const labels = await tm(page, 'preset').allInnerTexts();
+      assert.deepEqual(labels, PRESET_MINUTES.map((n) => strings[lang].minutesShort.replace('{n}', String(n))), lang);
+      for (const label of labels) assert.doesNotMatch(label, /minute/i, lang); // what the shared formatter would have said
+      seen.add(tidy(labels[2]));
+      assert.ok((await sideways(page)) <= 0, lang);
+      // The rest of the tool works as usual.
+      await page.locator('[data-tm="preset"][data-minutes="5"]').click();
+      assert.match(await tm(page, 'display').innerText(), /^(05:00|04:5\d)$/, lang);
+      assert.match(await clean(tm(page, 'meta')), /\d{1,2}:\d{2}/, lang);
+      assert.equal(await tm(page, 'wake').count(), 0, lang);
+      assert.equal(await tm(page, 'notify').count(), 0, lang);
+      assert.doesNotMatch(await clean(page.locator('#tool-timer')), JUNK, lang);
+    }
+    assert.deepEqual([...seen].sort(), ['5 Min.', '5 min', '5 د', '5 मिनट', '5 分', '5분', '5分钟'].sort());
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('the wake flag is up exactly while there is a countdown, or an alarm nobody has seen', async () => {
+  const site = await setup({ clock: true });
+  const { page } = site;
+  const wake = () => saved(page, 'wake');
+  try {
+    assert.equal(await wake(), 'false'); // nothing set going yet
+    await setBoxes(page, { s: '30' });
+    assert.equal(await wake(), 'false'); // a duration is not a countdown
+    await tm(page, 'go').click();
+    assert.equal(await wake(), 'true');
+    await tm(page, 'go').click(); // paused: nothing happens until someone comes back
+    assert.equal(await wake(), 'false');
+    await tm(page, 'go').click();
+    assert.equal(await wake(), 'true');
+    await tm(page, 'add').click();
+    assert.equal(await wake(), 'true');
+    await tm(page, 'reset').click();
+    assert.equal(await state(page), 'idle');
+    assert.equal(await wake(), 'false');
+
+    // The stopwatch needs no waking: its time is worked out from when it started.
+    await modeLabel(page, 1).click();
+    await tm(page, 'watch-go').click();
+    assert.equal(await wake(), 'false');
+    await tm(page, 'watch-go').click();
+    await modeLabel(page, 0).click();
+
+    // Time is up and ringing: wanted until the alarm is stopped.
+    await setBoxes(page, { s: '2' });
+    await tm(page, 'go').click();
+    await page.clock.runFor(2200);
+    assert.deepEqual([await state(page), (await engine(page)).ringing], ['done', true]);
+    assert.equal(await wake(), 'true');
+    await tm(page, 'stop-alarm').click();
+    assert.equal(await wake(), 'false');
+
+    // Rung out with the finished timer in view: seen, nothing left to wake for.
+    await tm(page, 'restart').click();
+    assert.equal(await wake(), 'true');
+    await page.clock.runFor(2200);
+    assert.equal(await wake(), 'true');
+    await page.clock.runFor(61 * SECOND);
+    assert.equal((await engine(page)).ringing, false);
+    assert.equal(await wake(), 'false');
+
+    // On another page: wanted, even after the alarm has rung out, until the bar is closed.
+    await tm(page, 'restart').click();
+    await hop(page, 'text-counter', '#tool-text-counter textarea');
+    assert.equal(await wake(), 'true');
+    await page.clock.runFor(2200);
+    const stop = page.locator('.tm-banner [data-tm="banner-stop"]');
+    assert.equal(await stop.innerText(), 'Stop alarm');
+    assert.equal(await wake(), 'true');
+    await page.clock.runFor(61 * SECOND);
+    assert.equal(await stop.innerText(), 'Close');
+    assert.equal(await wake(), 'true');
+    await stop.click();
+    assert.equal(await page.locator('.tm-banner').count(), 0);
+    assert.equal(await wake(), 'false');
+    assert.deepEqual(JSON.parse(await saved(page, 'timer')).seen, true);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('a wake flag left up with nothing to wake for does no harm, and is taken down', async () => {
+  const site = await setup();
+  const { page } = site;
+  const timer = { status: 'done', set: 300000, total: 300000, endAt: 0, remaining: 0, finishedAt: 0, seen: true };
+  const reloadWith = async (raw) => {
+    await page.evaluate((text) => {
+      localStorage.clear();
+      if (text !== null) localStorage.setItem('benri:timer:timer', text);
+      localStorage.setItem('benri:timer:wake', 'true');
+    }, raw);
+    await page.reload();
+    await page.waitForSelector('#tool-text-counter textarea');
+  };
+  try {
+    await hop(page, 'text-counter', '#tool-text-counter textarea');
+    for (const [what, raw, wantStatus] of [
+      ['no timer saved', null, 'idle'],
+      ['half a saved timer', '{"status":"runn', 'idle'],
+      ['rubbish', JSON.stringify({ status: 'running', endAt: 'soon', total: -1 }), 'idle'],
+      ['a number', '42', 'idle'],
+      ['an idle timer', JSON.stringify(createTimer(90000)), 'idle'],
+      ['a paused timer', JSON.stringify({ ...timer, status: 'paused', remaining: 120000 }), 'paused'],
+      ['a finished timer that was seen', JSON.stringify({ ...timer, finishedAt: Date.now() - 5000 }), 'done'],
+    ]) {
+      await reloadWith(raw);
+      // The shell loads the timer because of the flag. The timer finds nothing
+      // to carry on with, and takes the flag down so the next page is spared.
+      await page.waitForFunction(() => localStorage.getItem('benri:timer:wake') === 'false');
+      const e = await engine(page);
+      assert.deepEqual(
+        [e.status, e.ringing, e.rings, e.interval, e.deadline, e.banner, e.loop, e.audio, e.unlocking, e.views],
+        [wantStatus, false, 0, false, false, false, false, 'none', false, 0],
+        what,
+      );
+      assert.equal(await page.locator('.tm-banner').count(), 0, what);
+      assert.equal(await page.title(), 'Text counter — Benri', what);
+      assert.deepEqual([await count(page, '__loops'), await count(page, '__plays'), await count(page, '__intervals')], [0, 0, 0], what);
+    }
+
+    // An alarm nobody has seen, with a finish time that is no date: the bar
+    // gives a real time, and makes no sound for something that is long over.
+    await reloadWith(JSON.stringify({ ...timer, finishedAt: 1e300, seen: false }));
+    const banner = page.locator('.tm-banner');
+    await banner.waitFor();
+    assert.match(await clean(banner), /^Time is up Finished at \d{1,2}:\d{2} [AP]M Close Open timer$/);
+    assert.equal(await page.title(), 'Time is up · Text counter — Benri');
+    assert.deepEqual([await count(page, '__loops'), await count(page, '__plays'), await count(page, '__intervals')], [0, 0, 0]);
+    assert.equal(await saved(page, 'wake'), 'true');
+    await banner.locator('button').click();
+    assert.equal(await page.locator('.tm-banner').count(), 0);
+    assert.equal(await saved(page, 'wake'), 'false');
+    assert.equal(await page.title(), 'Text counter — Benri');
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+// A tab the browser has put to sleep: its timers do not fire and it hears of
+// no changes to storage, until it is on screen again.
+function sleepy() {
+  window.__asleep = false;
+  const timeout = window.setTimeout.bind(window);
+  const interval = window.setInterval.bind(window);
+  window.setTimeout = (fn, ms, ...args) => timeout(() => !window.__asleep && fn(...args), ms);
+  window.setInterval = (fn, ms, ...args) => interval(() => !window.__asleep && fn(...args), ms);
+  window.addEventListener('storage', (event) => window.__asleep && event.stopImmediatePropagation(), true);
+}
+
+test('a tab that slept through it does not ring again or undo what was done in another tab', async () => {
+  for (const [what, act, wanted, wake, shown] of [
+    // What is done in the first tab while the second sleeps, and what both must then show.
+    ['a new timer was started', 'restart', 'running', 'true', true],
+    ['the alarm was stopped', 'stop', 'done', 'false', true],
+    ['the timer was reset', 'reset', 'idle', 'false', true],
+    // Woken by its own slowed-down tick rather than by being shown again.
+    ['the timer was reset (and the tab only ticks again)', 'reset', 'idle', 'false', false],
+  ]) {
+    const site = await setup();
+    const { page } = site;
+    try {
+      const other = await site.context.newPage();
+      const otherErrors = [];
+      other.on('pageerror', (err) => otherErrors.push(err.message));
+      await other.addInitScript(sleepy);
+      await other.goto(`${site.url}?lang=en#/timer`);
+      await other.waitForSelector('[data-tm="display"]');
+      const stateOf = (p, s) => p.waitForFunction((want) => document.querySelector('[data-tm="timer"]').dataset.state === want, s);
+
+      await setBoxes(page, { s: '2' });
+      await tm(page, 'go').click();
+      await stateOf(other, 'running');
+      await other.evaluate(() => {
+        window.__asleep = true;
+      });
+      await page.waitForFunction(() => document.querySelector('[data-tm="timer"]').dataset.ringing === 'true');
+      if (act === 'stop') await tm(page, 'stop-alarm').click();
+      else await tm(page, 'reset').click();
+      if (act === 'restart') await page.locator('[data-tm="preset"][data-minutes="5"]').click();
+      assert.equal(await state(page), wanted, what);
+      const before = await saved(page, 'timer');
+
+      // The second tab comes round. As far as it knows, its timer has just ended.
+      await other.evaluate((show) => {
+        window.__asleep = false;
+        if (show) document.dispatchEvent(new Event('visibilitychange'));
+      }, shown);
+      await stateOf(other, wanted);
+      await page.waitForTimeout(400); // time for anything it wrongly saved to reach the first tab
+
+      assert.equal(await state(page), wanted, what);
+      assert.equal(await saved(page, 'timer'), before, what); // nothing was saved over it
+      assert.equal(await saved(page, 'wake'), wake, what);
+      const [a, b] = [await engine(page), await engine(other)];
+      assert.deepEqual([a.status, a.ringing, a.loop], [wanted, false, false], what);
+      assert.deepEqual([b.status, b.ringing, b.rings, b.loop, b.banner], [wanted, false, 0, false, false], what);
+      assert.equal(await count(other, '__loops'), 0, what); // it never rang there
+      assert.equal(await count(page, '__loops'), 1, what); // and only once here
+      if (act === 'restart') assert.match(await tm(other, 'display').innerText(), /^(05:00|04:5\d)$/, what);
+      assert.deepEqual(otherErrors, []);
+      assert.deepEqual(site.errors, []);
+    } finally {
+      await site.close();
+    }
+  }
+});
+
+function storageFull() {
+  Storage.prototype.setItem = function setItem() {
+    throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+  };
+}
+function storageBlocked() {
+  for (const name of ['getItem', 'setItem', 'removeItem']) {
+    Storage.prototype[name] = function blocked() {
+      throw new DOMException('The operation is insecure.', 'SecurityError');
+    };
+  }
+}
+
+test('storage full or blocked: the countdown is not lost to what is (not) saved, and rings once', async () => {
+  for (const [what, init] of [
+    ['full', storageFull],
+    ['blocked', storageBlocked],
+  ]) {
+    const site = await setup({ init: [init] });
+    const { page } = site;
+    // What a tab hears when it is shown again, and when another tab saves something.
+    const nudge = () =>
+      page.evaluate(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+        window.dispatchEvent(new Event('pageshow'));
+        window.dispatchEvent(new StorageEvent('storage', { key: 'benri:timer:timer' }));
+        window.dispatchEvent(new StorageEvent('storage', { key: 'benri:theme' }));
+      });
+    try {
+      await setBoxes(page, { s: '3' });
+      await tm(page, 'go').click();
+      assert.equal(await state(page), 'running', what);
+      // Nothing could be saved, so storage still holds no timer (or an idle
+      // one). That must not be mistaken for news from another tab.
+      await nudge();
+      await nudge();
+      assert.equal(await state(page), 'running', what);
+      assert.match(await tm(page, 'display').innerText(), /^00:0[123]$/, what);
+
+      await page.waitForFunction(() => document.querySelector('[data-tm="timer"]').dataset.ringing === 'true');
+      await nudge();
+      let e = await engine(page);
+      assert.deepEqual([e.status, e.ringing, e.rings, e.loop], ['done', true, 1, true], what);
+      assert.equal(await count(page, '__loops'), 1, what);
+      await tm(page, 'stop-alarm').click();
+      await nudge();
+      e = await engine(page);
+      assert.deepEqual([e.status, e.ringing, e.rings, e.loop, e.interval], ['done', false, 1, false, false], what);
+
+      // The stopwatch too.
+      await modeLabel(page, 1).click();
+      await tm(page, 'watch-go').click();
+      await page.waitForTimeout(120);
+      await tm(page, 'lap').click();
+      await nudge();
+      assert.equal(await tm(page, 'watch').getAttribute('data-state'), 'running', what);
+      assert.equal(await page.locator('.tm-laps tbody tr').count(), 1, what);
+      assert.deepEqual(site.errors, [], what);
+    } finally {
+      await site.close();
+    }
+  }
+});
+
+test('text enlarged to 200 % on a 320 px phone: nothing scrolls sideways or leaves the screen', async () => {
+  const site = await setup({ viewport: { width: 320, height: 700 } });
+  const { page } = site;
+  try {
+    for (const lang of ['en', 'de', 'hi', 'ar', 'ko', 'ja']) {
+      await page.evaluate(() => localStorage.clear());
+      await site.goto('timer', { lang });
+      await page.evaluate(() => {
+        document.documentElement.style.fontSize = '200%';
+      });
+      const check = async (what) => {
+        const over = await sideways(page);
+        assert.ok(over <= 0, `${lang}, ${what}: the page is ${over} px wider than the screen`);
+        // Nothing is cut off at the edge either (the lap table may scroll inside its own frame).
+        const cut = await page.locator('#tool-timer :is(button, input, label, p, h2, h3, th), .tm-banner, .tm-banner :is(button, a, strong, span)').evaluateAll((els) =>
+          els
+            .filter((el) => {
+              if (el.closest('.table-wrap, .visually-hidden')) return false;
+              const box = el.getBoundingClientRect();
+              return box.width > 0 && (box.right > window.innerWidth + 0.5 || box.left < -0.5);
+            })
+            .map((el) => el.textContent.trim().slice(0, 24)),
+        );
+        assert.deepEqual(cut, [], `${lang}, ${what}`);
+      };
+      await check('nothing running');
+      await page.locator('[data-tm="preset"][data-minutes="60"]').click();
+      await check('an hour running');
+      await tm(page, 'go').click();
+      await check('paused');
+      await tm(page, 'reset').click();
+      await setBoxes(page, { s: '1' });
+      await tm(page, 'go').click();
+      await page.waitForFunction(() => document.querySelector('[data-tm="timer"]').dataset.state === 'done');
+      await check('time is up');
+      await tm(page, 'stop-alarm').click();
+
+      await modeLabel(page, 1).click();
+      await tm(page, 'watch-go').click();
+      for (let i = 0; i < 2; i += 1) {
+        await page.waitForTimeout(60 + i * 50);
+        await tm(page, 'lap').click();
+      }
+      await tm(page, 'watch-go').click();
+      await check('stopwatch with laps');
+
+      // The bar that says the time is up, over the stopwatch.
+      await modeLabel(page, 0).click();
+      await tm(page, 'restart').click();
+      await modeLabel(page, 1).click();
+      await page.locator('.tm-banner').waitFor({ timeout: 10000 });
+      await check('the bar that says the time is up');
+      // However tall the bar gets, its buttons can be reached.
+      const bar = await page.locator('.tm-banner').evaluate((el) => ({ top: el.getBoundingClientRect().top, bottom: el.getBoundingClientRect().bottom, scrolls: getComputedStyle(el).overflowY }));
+      assert.ok(bar.top >= 0 && bar.bottom <= 700, `${lang}: ${JSON.stringify(bar)}`);
+      assert.equal(bar.scrolls, 'auto', lang);
+      await page.locator('[data-tm="banner-stop"]').click();
+    }
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('announcements: a mistake is said once, old news is taken away, a switched-off Start says why', async () => {
+  const site = await setup({ clock: true });
+  const { page } = site;
+  const go = tm(page, 'go');
+  const describedBy = async (locator) => {
+    const id = await locator.getAttribute('aria-describedby');
+    return id ? page.locator(`#${id}`) : null;
+  };
+  try {
+    assert.equal(await go.getAttribute('aria-describedby'), null);
+
+    // No time set: Start is switched off, and tells a screen reader why.
+    await setBoxes(page, {});
+    assert.equal(await go.isDisabled(), true);
+    let why = await describedBy(go);
+    assert.equal(await why.innerText(), 'Set a time longer than zero to start.');
+    assert.equal(await why.isVisible(), true);
+
+    // Something that is not a number. The message is on the box, on Start, and said aloud.
+    await typeIn(page, 'box-m', 'x');
+    await page.clock.runFor(50);
+    assert.equal(await said(page), 'Use numbers only, for example 5 or 1.5.');
+    assert.equal(await (await describedBy(tm(page, 'box-m'))).innerText(), 'Use numbers only, for example 5 or 1.5.');
+    why = await describedBy(go);
+    assert.equal(await why.innerText(), 'Use numbers only, for example 5 or 1.5.');
+    assert.equal(await why.isVisible(), true);
+    assert.equal(await go.isDisabled(), true);
+
+    // What was said is taken away after a few seconds, so that it is not found
+    // in the page later as if it were news.
+    await page.clock.runFor(7000);
+    assert.equal(await said(page), 'Use numbers only, for example 5 or 1.5.');
+    await page.clock.runFor(1500);
+    assert.equal(await said(page), '');
+    // Still wrong, one key later: nothing new to say.
+    await page.keyboard.type('y');
+    await page.clock.runFor(50);
+    assert.equal(await said(page), '');
+    assert.equal(await tm(page, 'box-m').getAttribute('aria-invalid'), 'true');
+    // Put right, then wrong again: said again.
+    await typeIn(page, 'box-m', '1');
+    await page.clock.runFor(50);
+    assert.equal(await said(page), '');
+    assert.equal(await tm(page, 'box-m').getAttribute('aria-invalid'), null);
+    assert.equal(await go.isDisabled(), false);
+    assert.equal(await go.getAttribute('aria-describedby'), null);
+    await page.keyboard.type('z');
+    await page.clock.runFor(50);
+    assert.equal(await said(page), 'Use numbers only, for example 5 or 1.5.');
+
+    // "Timer started" does not outstay the news either.
+    await typeIn(page, 'box-m', '1');
+    await page.keyboard.press('Enter');
+    await page.clock.runFor(50);
+    assert.equal(await state(page), 'running');
+    assert.equal(await said(page), 'Timer started');
+    await page.clock.runFor(8500);
+    assert.equal(await said(page), '');
+    assert.equal(await tm(page, 'display').innerText(), '00:52');
+
+    // Leaving with something still being said leaves nothing behind.
+    await go.click(); // pause
+    await page.clock.runFor(50);
+    assert.equal(await said(page), 'Timer paused');
+    await hop(page, 'text-counter', '#tool-text-counter textarea');
+    await page.clock.runFor(10000);
+    assert.equal(await count(page, '__intervals'), 0);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+// The autoplay rule, imitated: an audio context only starts while a tap or a
+// key press is being handled. (The test browser itself lets sound play freely.)
+function lockedAudio() {
+  let inGesture = false;
+  for (const type of ['pointerup', 'click', 'keydown']) {
+    window.addEventListener(
+      type,
+      () => {
+        inGesture = true;
+        setTimeout(() => {
+          inGesture = false;
+        }, 0);
+      },
+      true,
+    );
+  }
+  window.__unlocked = 0;
+  const states = new WeakMap();
+  const change = (ctx, value) => {
+    states.set(ctx, value);
+    queueMicrotask(() => typeof ctx.onstatechange === 'function' && ctx.onstatechange(new Event('statechange')));
+  };
+  Object.defineProperty(AudioContext.prototype, 'state', {
+    configurable: true,
+    get() {
+      return states.get(this) || 'suspended';
+    },
+  });
+  AudioContext.prototype.resume = function resume() {
+    if (inGesture && this.state !== 'running') {
+      window.__unlocked += 1;
+      change(this, 'running');
+    }
+    return Promise.resolve();
+  };
+  AudioContext.prototype.suspend = function suspend() {
+    if (this.state !== 'suspended') change(this, 'suspended');
+    return Promise.resolve();
+  };
+}
+
+test('after a reload: the key that stops the alarm does not make it sound first; any other key lets it be heard', async () => {
+  const site = await setup({ init: [lockedAudio] });
+  const { page } = site;
+  // A timer about to end, on a page nobody has touched since it was loaded.
+  const reloadRinging = async () => {
+    await page.evaluate(() => {
+      localStorage.setItem('benri:timer:timer', JSON.stringify({ status: 'running', set: 5000, total: 5000, endAt: Date.now() + 1200, remaining: 0, finishedAt: 0, seen: true }));
+    });
+    await page.reload();
+    await page.waitForSelector('[data-tm="display"]');
+    await page.waitForFunction(() => document.querySelector('[data-tm="timer"]').dataset.ringing === 'true');
+    const e = await engine(page);
+    // Ringing on screen; the browser allows no sound yet, and the tool is waiting for a tap or a key.
+    assert.deepEqual([e.ringing, e.audio, e.unlocking], [true, 'suspended', true]);
+    assert.equal(await count(page, '__unlocked'), 0);
+  };
+  const quiet = () => page.waitForFunction(() => document.querySelector('[data-tm="timer"]').dataset.ringing === 'false');
+  try {
+    // Space on "Stop alarm": the click comes when the key is let go. The key
+    // going down must not start the sound that letting go then stops.
+    await reloadRinging();
+    await tm(page, 'stop-alarm').focus();
+    await page.keyboard.down('Space');
+    await page.waitForTimeout(100);
+    assert.equal(await count(page, '__unlocked'), 0);
+    assert.equal((await engine(page)).audio, 'suspended');
+    await page.keyboard.up('Space');
+    await quiet();
+    assert.equal(await count(page, '__unlocked'), 0);
+
+    // The same with a mouse or a finger.
+    await reloadRinging();
+    await tm(page, 'stop-alarm').click();
+    await quiet();
+    assert.equal(await count(page, '__unlocked'), 0);
+
+    // And with the button on the bar, on another page.
+    await hop(page, 'text-counter', '#tool-text-counter textarea');
+    await page.evaluate(() => {
+      localStorage.setItem('benri:timer:timer', JSON.stringify({ status: 'running', set: 5000, total: 5000, endAt: Date.now() + 1200, remaining: 0, finishedAt: 0, seen: true }));
+      localStorage.setItem('benri:timer:wake', 'true');
+    });
+    await page.reload();
+    const stop = page.locator('.tm-banner [data-tm="banner-stop"]');
+    await stop.waitFor({ timeout: 10000 });
+    assert.equal(await stop.innerText(), 'Stop alarm');
+    await stop.focus();
+    await page.keyboard.down('Space');
+    await page.waitForTimeout(100);
+    assert.equal(await count(page, '__unlocked'), 0);
+    await page.keyboard.up('Space');
+    await page.locator('.tm-banner').waitFor({ state: 'detached' });
+    assert.equal(await count(page, '__unlocked'), 0);
+
+    // Any other key or tap while it rings is what lets the alarm be heard.
+    await hop(page, 'timer', '[data-tm="display"]');
+    await reloadRinging();
+    await page.keyboard.press('Shift');
+    await page.waitForFunction(async () => (await import('./tools/timer/tool.js')).inspectEngine().audio === 'running');
+    assert.equal(await count(page, '__unlocked'), 1);
+    const e = await engine(page);
+    assert.deepEqual([e.ringing, e.loop, e.unlocking], [true, true, false]);
+    await tm(page, 'stop-alarm').click();
+    await quiet();
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('heard at the loudspeaker: silence after Reset, while paused and on load; one alarm per finish across pages', async () => {
+  const site = await setup({ init: [audioTap] });
+  const { page } = site;
+  const fresh = () => page.evaluate(() => Object.assign(window.__ear, { notes: [], loudest: 0 }));
+  const listen = async (ms) => {
+    await fresh();
+    await page.waitForTimeout(ms);
+    return page.evaluate(() => ({ notes: window.__ear.notes, loudest: window.__ear.loudest }));
+  };
+  const heard = (n) => page.waitForFunction((min) => window.__ear.notes.length >= min, n, { timeout: 10000 });
+  const quiet = () => page.waitForFunction(() => window.__ear.peak < 1e-4);
+  const asleep = () => page.waitForFunction(async () => (await import('./tools/timer/tool.js')).inspectEngine().audio === 'suspended');
+  try {
+    // Reset while it rings: quiet at once, and nothing is left switched on.
+    await setBoxes(page, { s: '1' });
+    await fresh();
+    await tm(page, 'go').click();
+    await heard(3);
+    await tm(page, 'reset').click();
+    await quiet();
+    assert.deepEqual((await listen(1800)).notes, []);
+    let e = await engine(page);
+    assert.deepEqual([e.status, e.ringing, e.loop, e.interval, e.deadline, e.unlocking], ['idle', false, false, false, false, false]);
+    await asleep();
+    assert.equal(await count(page, '__intervals'), 0);
+    assert.equal(await page.title(), BASE_TITLE);
+
+    // Paused a second before the end: the end time comes and goes in silence.
+    await setBoxes(page, { s: '2' });
+    await tm(page, 'go').click();
+    await page.waitForTimeout(900);
+    await tm(page, 'go').click();
+    assert.equal(await state(page), 'paused');
+    assert.deepEqual((await listen(2500)).notes, []);
+    assert.equal(await state(page), 'paused');
+    await asleep();
+    await tm(page, 'reset').click();
+
+    // Ended 95 seconds ago while the page was closed: shown, not sounded, and
+    // the audio hardware is not even woken.
+    await page.evaluate(() => {
+      localStorage.setItem('benri:timer:timer', JSON.stringify({ status: 'running', set: 1000, total: 1000, endAt: Date.now() - 95000, remaining: 0, finishedAt: 0, seen: true }));
+    });
+    await page.reload();
+    await page.waitForSelector('[data-tm="display"]');
+    assert.equal(await state(page), 'done');
+    const onLoad = await listen(2000);
+    assert.deepEqual([onLoad.notes, onLoad.loudest], [[], 0]);
+    e = await engine(page);
+    assert.deepEqual([e.audio, e.ringing, e.loop, e.interval], ['none', false, false, false]);
+    assert.equal(await count(page, '__loops'), 0);
+
+    // One finish, two other pages visited while it rings: one alarm, never
+    // started twice, and the bar's button ends it.
+    await tm(page, 'restart').click(); // one second again
+    await fresh();
+    await hop(page, 'text-counter', '#tool-text-counter textarea');
+    await page.locator('.tm-banner').waitFor({ timeout: 10000 });
+    await heard(3);
+    await hop(page, 'unit-converter', '#tool-unit-converter > *');
+    await fresh();
+    await heard(3);
+    assert.equal(await count(page, '__loops'), 1);
+    await page.locator('.tm-banner [data-tm="banner-stop"]').click();
+    await quiet();
+    assert.deepEqual((await listen(1800)).notes, []);
+    assert.equal(await count(page, '__loops'), 1);
+    assert.equal(await count(page, '__intervals'), 0);
     assert.deepEqual(site.errors, []);
   } finally {
     await site.close();
