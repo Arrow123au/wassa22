@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { open, LANG_CODES } from './helpers.mjs';
 import {
   rat,
+  exactDecimal,
   toNumber,
   fixed,
   toDisplay,
@@ -281,6 +282,55 @@ test('exact numbers: reading, writing, rounding for display', () => {
   const huge = percentOf(1e300, 1e300).value;
   assert.equal(shown(huge), '1e598');
   assert.equal(shown(whatPercent(1, 1e300).percent), '1e-298');
+});
+
+test('typed text is read digit for digit, in the way the language writes numbers', () => {
+  const cases = [
+    // [typed, locale, the decimal it means]
+    ['150', 'en', '150'],
+    ['1.5', 'en', '1.5'],
+    ['1,5', 'en', '1.5'], // a lone comma not followed by three digits is a decimal comma
+    ['1,234', 'en', '1234'],
+    ['1,234.56', 'en', '1234.56'],
+    ['1.234,56', 'en', '1234.56'],
+    ['12,34,567.89', 'hi', '1234567.89'], // lakh grouping
+    ['1.234', 'de', '1234'],
+    ['1,234', 'de', '1.234'],
+    ['1.234.567', 'de', '1234567'],
+    ['84,50', 'de', '84.50'], // trailing zeros are kept as typed
+    ['1 234,56', 'fr', '1234.56'],
+    ['1\u202f234,56', 'fr', '1234.56'],
+    ["1'234.56", 'de', '1234.56'],
+    ['١٢٫٥', 'ar-u-nu-latn', '12.5'],
+    ['١٬٢٣٤٫٥', 'ar-u-nu-latn', '1234.5'],
+    ['۱۲۳', 'en', '123'],
+    ['१२३', 'hi-u-nu-latn', '123'],
+    ['１，９８０', 'ja', '1980'],
+    ['１２．５', 'ja', '12.5'],
+    ['\u22125', 'en', '-5'], // a real minus sign
+    ['.5', 'en', '.5'],
+    ['5e3', 'en', '5e3'],
+    // More digits than a double holds: Number() turns these into …98 and …336.
+    ['99999999999999.99', 'en', '99999999999999.99'],
+    ['33.333333333333333', 'en', '33.333333333333333'],
+    ['0,1234567890123456789', 'de', '0.1234567890123456789'],
+    ['9'.repeat(40), 'en', '9'.repeat(40)],
+  ];
+  for (const [typed, locale, expected] of cases) {
+    assert.equal(exactDecimal(typed, locale), expected, `${typed} (${locale})`);
+    assert.notEqual(rat(exactDecimal(typed, locale)), null, typed);
+  }
+  for (const bad of ['', ' ', 'abc', '1.2.3', '--4', '5 apples', '0x10', '1e999', '💯', '1,2,3', null, undefined]) {
+    assert.equal(exactDecimal(bad, 'en'), null, String(bad));
+  }
+  // Too small for a double is read as plain zero, not as a number that is "not zero" yet prints as 0.
+  assert.equal(n(rat(exactDecimal('1e-400', 'en'))), 0);
+  assert.equal(rat(exactDecimal('1e-400', 'en')).n, 0n);
+
+  // …and the arithmetic then keeps every digit.
+  assert.equal(fixed(percentOf(exactDecimal('50', 'en'), exactDecimal('99999999999999.99', 'en')).value, 3), '49999999999999.995');
+  assert.equal(fixed(percentOf('100', '12345678901234567890.123456').value, 6), '12345678901234567890.123456');
+  assert.equal(fixed(whatPercent('1', '99999999999999999999').percent, 25), '0.0000000000000000010000000');
 });
 
 test('strings: every language has its own text for every label', () => {
@@ -705,6 +755,11 @@ test('numbers are read and written the way each language writes them', async () 
     await mode(page, 'tip');
     await fill(page, { bill: '٨٤٫٥', tip: '١٥', people: '٤' });
     assert.equal(await text(page, sel('value')), '24.29');
+    // The comma an Arabic keyboard types (،) and the Arabic percent sign.
+    await fill(page, { bill: '٨٤،٥', tip: '١٥٪' });
+    assert.equal(await page.locator(`${ROOT} [aria-invalid="true"]`).count(), 0);
+    assert.equal(await text(page, sel('value')), '24.29');
+    assert.equal(await page.locator(`${ROOT} [data-tip="15"]`).getAttribute('aria-pressed'), 'true');
     assert.deepEqual(site.errors, []);
   } finally {
     await site.close();
@@ -787,7 +842,7 @@ test('what you entered survives a language switch and a reload', async () => {
     assert.equal(await page.locator(box('number')).inputValue(), '1200');
     assert.equal(await text(page, sel('value')), '18');
     await mode(page, 'tip');
-    assert.equal(await page.locator(box('bill')).inputValue(), '84,5');
+    assert.equal(await page.locator(box('bill')).inputValue(), '84,50'); // the digits typed, cents and all
     assert.equal(await page.locator(sel('round')).inputValue(), '1');
     assert.equal(await page.locator(sel('decimals')).inputValue(), '3');
     assert.equal(await text(page, sel('value')), '25,000');
@@ -795,7 +850,7 @@ test('what you entered survives a language switch and a reload', async () => {
     // German → Japanese → reload: still there.
     await page.selectOption('#lang-select', 'ja');
     await page.waitForFunction((s) => document.querySelector(s)?.textContent.includes('1人'), sel('question'));
-    assert.equal(await page.locator(box('bill')).inputValue(), '84.5');
+    assert.equal(await page.locator(box('bill')).inputValue(), '84.50');
     assert.equal(await text(page, sel('value')), '25.000');
     await page.reload();
     await page.waitForSelector(sel('value'));
@@ -912,6 +967,343 @@ test('keyboard only: pick a question, fill it in, reach the answer', async () =>
     const unlabelled = await page.evaluate((root) => [...document.querySelectorAll(`${root} input, ${root} select`)].filter((el) => !(el.labels && el.labels.length && el.labels[0].textContent.trim())).length, ROOT);
     assert.equal(unlabelled, 0);
     assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+// ------------------------------------------------- found in review ----------
+
+test('long numbers keep every digit typed, in the question, the answer and across languages', async () => {
+  const site = await open();
+  try {
+    const { page } = site;
+    await site.goto(ID);
+    // Sixteen significant digits: a double reads this as …999.98.
+    await fill(page, { percent: '50', number: '99999999999999.99' });
+    assert.equal(await text(page, sel('label')), 'What is 50% of 99,999,999,999,999.99?');
+    assert.equal(await text(page, sel('value')), '49,999,999,999,999.995');
+    assert.equal(await text(page, sel('formula')), '99,999,999,999,999.99 × 50 ÷ 100 = 49,999,999,999,999.995');
+    await fill(page, { percent: '33.333333333333333', number: '300' });
+    assert.equal(await text(page, sel('label')), 'What is 33.333333333333333% of 300?');
+    // 99.999999999999999: to six decimals that is 100, and it is marked as rounded.
+    assert.equal(await text(page, sel('value')), '100');
+    assert.equal(await text(page, sel('formula')), '300 × 33.333333333333333 ÷ 100 ≈ 100');
+
+    // A language with a decimal comma rewrites the boxes without losing digits.
+    await fill(page, { percent: '50', number: '99999999999999.99' });
+    await page.selectOption('#lang-select', 'de');
+    await page.waitForFunction((s) => document.querySelector(s)?.textContent.includes('von'), sel('question'));
+    assert.equal(await page.locator(box('number')).inputValue(), '99999999999999,99');
+    assert.equal(await text(page, sel('value')), '49.999.999.999.999,995');
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('in the working, numbers written as m × 10ⁿ are bracketed', async () => {
+  const site = await open();
+  try {
+    const { page } = site;
+    await site.goto(ID);
+    // Without brackets this would read as (1 ÷ 2) × 10⁻⁷ × 100, a different sum.
+    await mode(page, 'what');
+    await fill(page, { part: '1', whole: '0.0000002' });
+    assert.equal(await text(page, sel('value')), '500,000,000%');
+    assert.equal(await text(page, sel('formula')), '1 ÷ (2 × 10⁻⁷) × 100 = 500,000,000%');
+    await mode(page, 'change');
+    await fill(page, { from: '-2e20', to: '2e20' });
+    assert.equal(await text(page, sel('value')), '+200%');
+    assert.equal(await text(page, sel('formula')), '((2 × 10²⁰) − (-2 × 10²⁰)) ÷ (2 × 10²⁰) × 100 = +200%');
+    await mode(page, 'tip');
+    await fill(page, { bill: '5e16', tip: '', people: '2e15' });
+    assert.equal(await text(page, sel('value')), '25.00');
+    assert.equal(await text(page, sel('formula')), '(5 × 10¹⁶) ÷ (2 × 10¹⁵) = 25.00');
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('a damaged saved language tag cannot stop the tool from opening', async () => {
+  // German has a decimal comma, so saved numbers are re-read in the saved language.
+  const site = await open({ lang: 'de' });
+  try {
+    const { page } = site;
+    await site.goto(ID);
+    for (const locale of ['"??"', '"x"', '5', 'null', '"en-"', '{"a":1}']) {
+      await page.evaluate((l) => localStorage.setItem('benri:percentage-calculator:state', `{"mode":"of","values":{"of":{"percent":"1,5","number":"200"}},"locale":${l}}`), locale);
+      await page.reload();
+      await page.waitForSelector(sel('question'));
+      assert.equal(await page.locator(box('percent')).inputValue(), '1,5', locale);
+      assert.equal(await text(page, sel('value')), '3', locale);
+    }
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('figures beside the answer never break in the middle of a number', async () => {
+  const oneLine = (page) => page.evaluate((root) => [...document.querySelectorAll(`${root} [data-stat] > span`)].filter((s) => s.getClientRects().length !== 1).map((s) => s.textContent), ROOT);
+  for (const [lang, width] of [['en', 360], ['en', 390], ['ar', 360], ['ko', 360], ['en', 1280]]) {
+    const site = await open({ lang, viewport: { width, height: 740 } });
+    try {
+      const { page } = site;
+      await site.goto(ID);
+      await mode(page, 'tip');
+      await fill(page, { bill: '12345.67', tip: '15', people: '3' });
+      await page.selectOption(sel('round'), '1');
+      assert.equal(await page.locator(`${ROOT} [data-stat]`).count(), 4);
+      assert.deepEqual(await oneLine(page), [], `${lang} ${width}: five-figure bill`);
+      await fill(page, { bill: '1234567.89' });
+      assert.deepEqual(await oneLine(page), [], `${lang} ${width}: seven-figure bill`);
+      await mode(page, 'adjust');
+      await fill(page, { number: '-1234.5', percent: '17.5' });
+      assert.deepEqual(await oneLine(page), [], `${lang} ${width}: negative with decimals`);
+      // Short figures keep the full size.
+      await fill(page, { number: '150', percent: '20' });
+      assert.equal(await page.locator(stat('amount')).evaluate((el) => el.style.fontSize), '');
+      assert.equal(await sideways(page), 0);
+      assert.deepEqual(site.errors, []);
+    } finally {
+      await site.close();
+    }
+  }
+  // Turning the phone: the figures are fitted again for the new width.
+  const site = await open({ viewport: { width: 740, height: 360 } });
+  try {
+    const { page } = site;
+    await site.goto(ID);
+    await mode(page, 'tip');
+    await fill(page, { bill: '12345.67', tip: '15', people: '3' });
+    await page.selectOption(sel('round'), '1');
+    await page.setViewportSize({ width: 360, height: 740 });
+    await page.waitForFunction((root) => [...document.querySelectorAll(`${root} [data-stat] > span`)].every((s) => s.getClientRects().length === 1), ROOT);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('Japanese and Korean: prices have no decimals until one is typed with them', async () => {
+  for (const lang of ['ja', 'ko']) {
+    const site = await open({ lang });
+    try {
+      const { page } = site;
+      await site.goto(ID);
+      await mode(page, 'tip');
+      await fill(page, { bill: '8450', tip: '15', people: '4' });
+      assert.equal(await page.locator(sel('decimals')).inputValue(), '0');
+      assert.equal(await text(page, sel('value')), '2,429'); // 9717.5 ÷ 4 = 2429.375
+      // A bill with cents is not in yen or won: show the cents.
+      await fill(page, { bill: '84.50' });
+      assert.equal(await page.locator(sel('decimals')).inputValue(), '2');
+      assert.equal(await text(page, sel('value')), '24.29');
+      assert.equal(await text(page, stat('tip')), '12.68');
+      await fill(page, { bill: '84' });
+      assert.equal(await page.locator(sel('decimals')).inputValue(), '0');
+      assert.equal(await text(page, stat('tip')), '13'); // 12.6
+      // Once the person chooses, the choice stays, whatever is typed.
+      await page.selectOption(sel('decimals'), '0');
+      await fill(page, { bill: '84.50' });
+      assert.equal(await page.locator(sel('decimals')).inputValue(), '0');
+      assert.equal(await text(page, stat('tip')), '13'); // 12.675
+      await page.reload();
+      await page.waitForSelector(sel('value'));
+      assert.equal(await page.locator(sel('decimals')).inputValue(), '0');
+      assert.deepEqual(site.errors, []);
+    } finally {
+      await site.close();
+    }
+  }
+  // Everywhere else money starts at two decimals.
+  const site = await open({ lang: 'hi' });
+  try {
+    await site.goto(ID);
+    await mode(site.page, 'untax');
+    await fill(site.page, { gross: '590', rate: '18' });
+    assert.equal(await site.page.locator(sel('decimals')).inputValue(), '2');
+    assert.equal(await text(site.page, sel('value')), '500.00');
+  } finally {
+    await site.close();
+  }
+});
+
+test('screen readers hear the answer with its direction, or what is wrong', async () => {
+  const site = await open();
+  try {
+    const { page } = site;
+    const heard = (wanted) => page.waitForFunction(([s, w]) => document.querySelector(s).textContent === w, [`${ROOT} [role="status"]`, wanted]);
+    await site.goto(ID);
+    await mode(page, 'change');
+    await fill(page, { from: '200', to: '150' });
+    await heard('What is the percentage change from 200 to 150? -25% Decrease');
+    await mode(page, 'discount');
+    await fill(page, { price: '80', off: '25', tax: 'x' });
+    await page.locator(box('off')).fill('120');
+    // Two boxes are wrong; the one being typed in is the one read out.
+    await heard('Enter a percentage from 0 to 100.');
+    await page.locator(box('off')).fill('25');
+    await heard('Enter a number, for example 12.5.');
+    await page.locator(box('tax')).fill('');
+    await heard('Final price 60.00');
+    await mode(page, 'whole');
+    await fill(page, { part: '0', percent: '0' });
+    await heard('0% of any number is 0, so the number cannot be worked out. Enter a percentage other than 0.');
+    // Exactly one polite live region, and it is not the visible result (which changes on every key).
+    assert.equal(await page.locator(`${ROOT} [role="status"], ${ROOT} [aria-live]`).count(), 1);
+
+    // Coming back to remembered numbers shows the answer without reading it out unasked…
+    await fill(page, { part: '30', percent: '20' });
+    await heard('30 is 20% of what number? 150');
+    await page.reload();
+    await page.waitForSelector(sel('value'));
+    assert.equal(await text(page, sel('value')), '150');
+    await page.waitForTimeout(1100);
+    assert.equal(await page.locator(`${ROOT} [role="status"]`).textContent(), '');
+    // …until something is changed.
+    await page.locator(box('percent')).fill('10');
+    await heard('30 is 10% of what number? 300');
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('every control has a name and is big enough to tap, in every question', async () => {
+  for (const [lang, width] of [['en', 360], ['de', 320], ['ar', 360]]) {
+    const site = await open({ lang, viewport: { width, height: 740 } });
+    try {
+      const { page } = site;
+      await site.goto(ID);
+      for (const m of Object.keys(SAMPLE)) {
+        await mode(page, m);
+        await fill(page, SAMPLE[m]);
+        const problems = await page.evaluate((root) => {
+          const out = [];
+          // What the finger lands on: for the increase/decrease choice that is the label, not the hidden radio.
+          for (const el of document.querySelectorAll(`${root} input:not([type="radio"]), ${root} select, ${root} button, ${root} input[type="radio"] + label`)) {
+            const r = el.getBoundingClientRect();
+            if (r.width > 0 && (r.height < 44 || r.width < 44)) out.push(`small: ${el.tagName} ${el.textContent.trim()} ${Math.round(r.width)}×${Math.round(r.height)}`);
+          }
+          for (const el of document.querySelectorAll(`${root} input, ${root} select, ${root} button`)) {
+            const name = el.getAttribute('aria-label') || (el.labels && [...el.labels].map((l) => l.textContent.trim()).join(' ')) || el.textContent.trim();
+            if (!name) out.push(`unnamed: ${el.outerHTML.slice(0, 80)}`);
+          }
+          const fieldset = document.querySelector(`${root} fieldset`);
+          if (fieldset && !fieldset.querySelector('legend')?.textContent.trim()) out.push('choice without a legend');
+          return out;
+        }, ROOT);
+        assert.deepEqual(problems, [], `${lang} ${width} ${m}`);
+      }
+      assert.deepEqual(site.errors, []);
+    } finally {
+      await site.close();
+    }
+  }
+});
+
+test('leaving and coming back leaves one clean copy and what was typed', async () => {
+  const site = await open();
+  try {
+    const { page } = site;
+    await site.goto(ID);
+    await mode(page, 'discount');
+    await fill(page, { price: '80', off: '25' });
+    for (let i = 0; i < 4; i += 1) {
+      await page.evaluate(() => {
+        location.hash = '#/';
+      });
+      await page.waitForSelector('#tool-tray a');
+      await page.evaluate((id) => {
+        location.hash = `#/${id}`;
+      }, ID);
+      await page.waitForSelector(sel('value'));
+    }
+    assert.equal(await page.locator(ROOT).count(), 1);
+    assert.equal(await page.locator(`${ROOT} .panel`).count(), 2);
+    assert.equal(await page.locator(`${ROOT} [role="status"]`).count(), 1);
+    assert.equal(await text(page, sel('value')), '60.00');
+    // Only this tool's own state and the language are kept.
+    const keys = await page.evaluate(() => Object.keys(localStorage).sort());
+    assert.deepEqual(keys.filter((k) => k !== 'benri:lang' && k !== 'benri:theme'), ['benri:percentage-calculator:state']);
+    await page.waitForTimeout(900); // a pending announcement from a closed copy must not throw
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('assistive technology finds every control by role and name', async () => {
+  const site = await open();
+  try {
+    const { page } = site;
+    await site.goto(ID);
+    const tool = page.locator(ROOT);
+    const one = async (locator, what) => assert.equal(await locator.count(), 1, what);
+
+    await one(tool.getByRole('combobox', { name: 'What do you want to work out?' }), 'question picker');
+    await one(tool.getByRole('heading', { level: 2, name: 'What is X% of Y?' }), 'question heading');
+    assert.equal(await page.getByRole('heading', { level: 1 }).count(), 1);
+    await one(tool.getByRole('group', { name: 'What is X% of Y?' }), 'boxes grouped under the question');
+    await one(tool.getByRole('textbox', { name: 'Percentage (X)' }), 'percentage box');
+    await one(tool.getByRole('textbox', { name: 'Number (Y)' }), 'number box');
+    await one(tool.getByRole('region', { name: 'Answer' }), 'answer region');
+    await one(tool.getByRole('status'), 'status');
+    assert.equal(await tool.locator('input[type="number"]').count(), 0);
+
+    await mode(page, 'adjust');
+    await one(tool.getByRole('group', { name: 'Increase or decrease' }), 'choice group');
+    await one(tool.getByRole('radio', { name: 'Increase', exact: true, checked: true }), 'increase');
+    await one(tool.getByRole('radio', { name: 'Decrease', exact: true, checked: false }), 'decrease');
+    await fill(page, { number: '150', percent: '20' });
+    await one(tool.getByRole('button', { name: 'Copy the answer' }), 'copy');
+    await one(tool.getByRole('button', { name: 'Clear' }), 'clear');
+    // Arrow keys move the choice, as for any radio group.
+    await tool.getByRole('radio', { name: 'Increase', exact: true }).focus();
+    await page.keyboard.press('ArrowRight');
+    await one(tool.getByRole('radio', { name: 'Decrease', exact: true, checked: true }), 'decrease chosen by keyboard');
+    assert.equal(await text(page, sel('value')), '120');
+
+    await mode(page, 'tip');
+    await fill(page, { bill: '50' });
+    await one(tool.getByRole('group', { name: 'Common tips' }), 'quick picks group');
+    await tool.getByRole('button', { name: 'Set the tip to 20%' }).focus();
+    await page.keyboard.press('Space');
+    await one(tool.getByRole('button', { name: 'Set the tip to 20%', pressed: true }), 'pressed quick pick');
+    assert.equal(await tool.getByRole('button', { pressed: true }).count(), 1);
+    assert.equal(await text(page, sel('value')), '60.00');
+    await one(tool.getByRole('textbox', { name: 'People' }), 'people');
+    await one(tool.getByRole('combobox', { name: 'Round each share up' }), 'rounding');
+    await one(tool.getByRole('combobox', { name: 'Decimal places' }), 'decimals');
+
+    // A wrong entry is marked on the box and described by the message beside it; the hint stays.
+    await mode(page, 'discount');
+    await fill(page, { price: '80', off: '25', off2: '150' });
+    const extra = tool.getByRole('textbox', { name: 'Extra discount (%)' });
+    assert.equal(await extra.getAttribute('aria-invalid'), 'true');
+    const described = await extra.evaluate((el) => el.getAttribute('aria-describedby').split(' ').map((id) => document.getElementById(id).textContent).join(' | '));
+    assert.equal(described, 'Optional. Taken off the already reduced price. | Enter a percentage from 0 to 100.');
+    assert.equal(await tool.getByRole('textbox', { name: 'Discount (%)', exact: true }).getAttribute('aria-invalid'), null);
+
+    // In a left-to-right language the sentences carry no invisible direction marks,
+    // so names match what is seen; in Arabic the marks stay, to keep numbers in order.
+    const marks = /[\u2066-\u2069\u200e\u200f\u061c]/;
+    const raw = () => page.locator(ROOT).evaluate((el) => el.textContent);
+    assert.doesNotMatch(await raw(), marks);
+    assert.deepEqual(site.errors, []);
+
+    const arabic = await open({ lang: 'ar' });
+    try {
+      await arabic.goto(ID);
+      await arabic.page.selectOption(sel('mode'), 'of');
+      assert.match(await arabic.page.locator(sel('question')).evaluate((el) => el.textContent), /\u2066.*\u2069/);
+      assert.deepEqual(arabic.errors, []);
+    } finally {
+      await arabic.close();
+    }
   } finally {
     await site.close();
   }

@@ -22,6 +22,8 @@ import {
   between,
   addToDate,
   describeDate,
+  isBeforeGregorian,
+  GREGORIAN_START,
 } from '../tools/date-calculator/tool.js';
 
 const D = (text) => {
@@ -522,6 +524,78 @@ test('todayLocal reads the local calendar date, not the UTC one', () => {
   assert.deepEqual(todayLocal(new Date(2024, 1, 29, 12)), { y: 2024, m: 2, d: 29 });
 });
 
+test('ISO long years: 71 in every 400-year cycle', () => {
+  const weeksIn = (y) => isoWeek({ y, m: 12, d: 28 }).week; // 28 December is always in the last week
+  // The 53-week years of this century, as listed in the ISO week date article on Wikipedia.
+  const long = [];
+  for (let y = 2000; y <= 2100; y += 1) if (weeksIn(y) === 53) long.push(y);
+  assert.deepEqual(long, [2004, 2009, 2015, 2020, 2026, 2032, 2037, 2043, 2048, 2054, 2060, 2065, 2071, 2076, 2082, 2088, 2093, 2099]);
+  // 71 of every 400 years are long (the cycle has 20 871 weeks = 400 × 52 + 71).
+  let inCycle = 0;
+  for (let y = 2000; y < 2400; y += 1) inCycle += weeksIn(y) === 53 ? 1 : 0;
+  assert.equal(inCycle, 71);
+  assert.equal(146097 / 7, 400 * 52 + 71);
+  // Python: sum(date(y, 12, 28).isocalendar()[1] == 53 for y in range(1, 10000))
+  let all = 0;
+  for (let y = 1; y <= 9999; y += 1) all += weeksIn(y) === 53 ? 1 : 0;
+  assert.equal(all, 1775);
+  // A year is long exactly when it starts on a Thursday, or is a leap year starting on a Wednesday.
+  for (let y = 1; y <= 9999; y += 1) {
+    const jan1 = dayOfWeek({ y, m: 1, d: 1 });
+    assert.equal(weeksIn(y) === 53, jan1 === 4 || (isLeapYear(y) && jan1 === 3), String(y));
+  }
+  // Python: sum(iso.week * iso.weekday + iso.year for every day from 1900-01-01 to 2100-12-31)
+  let checksum = 0;
+  for (let n = toDayNumber(D('1900-01-01')); n <= toDayNumber(D('2100-12-31')); n += 1) {
+    const w = isoWeek(fromDayNumber(n));
+    checksum += w.week * w.weekday + w.year;
+  }
+  assert.equal(checksum, 154636135);
+});
+
+test('far from today: month ends across the whole range match Temporal', () => {
+  // Generated with @js-temporal/polyfill, biased towards days 28–31: [start, end, years, months, days, total days].
+  const until = [
+    ['2161-12-31', '8401-08-28', 6239, 7, 28, 2278988], ['2860-08-10', '6483-12-28', 3623, 4, 18, 1323413], ['4719-08-28', '9792-04-28', 5072, 8, 0, 1852755],
+    ['1755-03-08', '7523-10-28', 5768, 7, 20, 2106952], ['1828-12-30', '5261-06-29', 3432, 5, 30, 1253694], ['9554-01-29', '9972-10-28', 418, 8, 29, 152944],
+    ['3913-10-22', '8375-01-28', 4461, 3, 6, 1629445], ['3096-09-22', '6930-02-28', 3833, 5, 6, 1400133], ['0916-05-30', '1967-01-26', 1050, 7, 27, 383745],
+    ['3973-07-28', '5902-10-30', 1929, 3, 2, 704646], ['3050-09-30', '4205-07-13', 1154, 9, 13, 421776], ['7750-10-31', '9479-01-18', 1728, 2, 18, 631218],
+    ['1622-07-28', '6556-03-29', 4933, 8, 1, 1801986], ['0765-12-29', '7425-08-17', 6659, 7, 19, 2432381], ['3135-09-19', '5114-04-15', 1978, 6, 27, 722658],
+  ];
+  for (const [a, b, years, months, days, total] of until) {
+    assert.deepEqual(diffCalendar(D(a), D(b)), { years, months, days, reversed: false }, `${a} → ${b}`);
+    assert.deepEqual(diffCalendar(D(b), D(a)), { years, months, days, reversed: true }, `${b} → ${a}`);
+    assert.equal(diffDays(D(a), D(b)), total, `${a} → ${b}`);
+  }
+  // [date, years, months, weeks, days, result]
+  const added = [
+    ['2851-09-17', 272, 23, 28, 210, '3126-09-27'], ['7014-03-30', -160, -25, -4, -270, '6851-05-07'], ['8776-01-28', 45, 16, 19, 320, '8823-08-24'],
+    ['2646-06-26', -79, -26, -11, -389, '2564-01-16'], ['1097-07-07', -269, -8, -5, -168, '0827-04-18'], ['0361-12-30', 75, 15, 30, 353, '0439-10-14'],
+    ['3386-08-29', 111, 6, 13, 96, '3498-09-03'], ['4136-02-29', 194, 27, 26, 53, '4333-01-19'], ['0187-03-29', 131, 2, 14, 224, '0319-04-16'],
+    ['7076-06-28', -15, -9, -3, -54, '7060-07-15'], ['1628-07-28', 28, 10, 7, 129, '1657-11-22'], ['6643-06-28', -169, -3, -28, -289, '6472-11-28'],
+    ['8078-06-28', -140, -30, -12, -266, '7935-01-12'], ['9052-02-29', -119, -5, -24, -368, '8931-04-12'], ['5492-05-28', 296, 10, 1, 52, '5789-05-26'],
+  ];
+  for (const [date, years, months, weeks, days, expected] of added) {
+    assert.equal(iso(addToDate(D(date), { years, months, weeks, days }).date), expected, `${date} + ${years}y ${months}m ${weeks}w ${days}d`);
+  }
+});
+
+test('all of history at once: 0001-01-01 to 9999-12-31, both days counted', () => {
+  // 0001-01-01 is a Monday, so the 3 652 059 days are 521 722 whole Mon–Sun weeks and 5 more days (Mon–Fri).
+  const expected = { 'sat-sun': 521722 * 5 + 5, 'fri-sat': 521722 * 5 + 4, sun: 521722 * 6 + 5 };
+  // numpy.busday_count('0001-01-01', '10000-01-01', weekmask) gives the same three numbers.
+  assert.deepEqual(expected, { 'sat-sun': 2608615, 'fri-sat': 2608614, sun: 3130337 });
+  for (const [key, workdays] of Object.entries(expected)) {
+    const r = between(D('9999-12-31'), D('0001-01-01'), { includeEnd: true, weekend: WEEKENDS[key] });
+    assert.equal(r.reversed, true);
+    assert.equal(r.days, 3652059);
+    assert.deepEqual([r.weeks, r.weekDays], [521722, 5]);
+    assert.equal(r.workdays, workdays, key);
+    assert.equal(r.weekendDays, 3652059 - workdays, key);
+    assert.deepEqual([r.hours, r.minutes], [87649416, 5258964960]);
+  }
+});
+
 // --------------------------------------------------------------- browser ----
 
 const ROOT = '#tool-date-calculator';
@@ -701,7 +775,7 @@ test('empty, half-typed and impossible input stays neutral', async () => {
     assert.equal(await box.getAttribute('aria-invalid'), 'true');
     const errorId = await box.getAttribute('aria-describedby');
     assert.equal(await page.locator(`#${errorId}`).isVisible(), true);
-    assert.equal(await page.locator(`#${errorId}`).innerText(), 'Enter a full date with a year between 1 and 9999.');
+    assert.equal(await page.locator(`#${errorId}`).innerText(), 'That is not a complete, real date. Check the day, month and year (years 1 to 9999).');
     for (const bad of ['2024-02-30', '0000-05-05', '31/01/2024', 'tomorrow']) {
       await typeRaw(bad);
       assert.equal(await box.getAttribute('aria-invalid'), 'true', bad);
@@ -734,7 +808,7 @@ test('add or subtract: clamping, subtraction, working days, bad numbers', async 
     await site.context.grantPermissions(['clipboard-read', 'clipboard-write']);
     await ui.view('add').getByRole('button', { name: 'Copy the date in ISO format' }).click();
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), '2024-02-29');
-    await ui.view('add').getByRole('button', { name: 'Copy', exact: true }).click();
+    await ui.view('add').getByRole('button', { name: 'Copy the date', exact: true }).click();
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'Thursday, February 29, 2024');
 
     // No clamping, no hint.
@@ -1151,5 +1225,555 @@ test('accessible: labelled controls, big enough targets, results announced', asy
     assert.equal(await ui.view('add').isVisible(), true);
     await page.keyboard.press('ArrowRight');
     assert.equal(await ui.view('about').isVisible(), true);
+  });
+});
+
+test('a typed date that does not exist is explained once the box is left', async () => {
+  await withSite({}, async (page) => {
+    const ui = driver(page);
+    const end = ui.date('between', 1);
+    const error = ui.view('between').locator('.error').nth(1);
+    // 30 February, typed by hand: the browser keeps it in the box but reports no value.
+    await end.focus();
+    await page.keyboard.type('02302024');
+    assert.equal(await end.inputValue(), '');
+    assert.equal(await end.evaluate((el) => el.validity.badInput), true);
+    // Still typing: nothing is flagged yet.
+    assert.equal(await end.getAttribute('aria-invalid'), null);
+    assert.equal(await error.isVisible(), false);
+    // Leaving the box: the answer stays neutral and the field says what is wrong.
+    await ui.view('between').getByRole('button', { name: 'Swap the dates' }).focus();
+    assert.equal(await end.getAttribute('aria-invalid'), 'true');
+    assert.equal(await end.getAttribute('aria-describedby'), await error.getAttribute('id'));
+    assert.equal(await error.isVisible(), true);
+    assert.equal(await error.innerText(), 'That is not a complete, real date. Check the day, month and year (years 1 to 9999).');
+    assert.equal(await ui.text('between', 'value'), '—');
+    // The other field is not blamed.
+    assert.equal(await ui.date('between', 0).getAttribute('aria-invalid'), null);
+    assert.equal(await ui.view('between').locator('.error').nth(0).isVisible(), false);
+    // It is read out too.
+    await page.waitForFunction((sel) => /End date\s+That is not a complete, real date/.test(document.querySelector(sel).textContent), `${ROOT} [role="status"]`);
+    // Nothing unreadable was remembered.
+    assert.equal(await page.evaluate(() => localStorage.getItem('benri:date-calculator:end')), null);
+
+    // Correcting the day (30 → 28) clears the error and gives the answer.
+    await end.focus();
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.type('28');
+    assert.equal(await end.inputValue(), '2024-02-28');
+    assert.equal(await end.getAttribute('aria-invalid'), null);
+    assert.equal(await error.isVisible(), false);
+    assert.equal(await ui.text('between', 'value'), '741 days'); // Python: (date(2026,3,10) - date(2024,2,28)).days = 366 + 365 + 10
+
+    // A date left half filled in (month and day, no year) gets the same help…
+    await ui.mode(2);
+    const about = ui.date('about');
+    await about.fill('');
+    await about.focus();
+    await page.keyboard.type('0229');
+    assert.equal(await about.getAttribute('aria-invalid'), null);
+    await ui.todayButton('about').focus();
+    assert.equal(await about.getAttribute('aria-invalid'), 'true');
+    assert.equal(await ui.text('about', 'value'), '—');
+    // …and 29 February in a year that has none is caught the same way.
+    await about.focus();
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.type('1900');
+    await ui.todayButton('about').focus();
+    assert.equal(await about.getAttribute('aria-invalid'), 'true');
+    await about.focus();
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.type('2000');
+    assert.equal(await about.inputValue(), '2000-02-29');
+    assert.equal(await about.getAttribute('aria-invalid'), null);
+    assert.equal(await ui.text('about', 'value'), 'Tuesday');
+
+    // An empty box that was only tabbed through is not an error.
+    await about.fill('');
+    await about.focus();
+    await ui.todayButton('about').focus();
+    assert.equal(await about.getAttribute('aria-invalid'), null);
+    // "Today" rescues a broken box.
+    await about.focus();
+    await page.keyboard.type('0230');
+    await ui.todayButton('about').click();
+    assert.equal(await about.inputValue(), '2026-03-10');
+    assert.equal(await about.getAttribute('aria-invalid'), null);
+  });
+});
+
+test('amounts keep their value, not their spelling, when the language changes', async () => {
+  await withSite({ lang: 'de' }, async (page) => {
+    const ui = driver(page);
+    await ui.mode(1);
+    await ui.date('add').fill('2024-01-31');
+    await ui.amount(3).fill('1.000'); // a thousand in German
+    assert.equal(await ui.text('add', 'isoCode'), '2026-10-27'); // Python: date(2024,1,31) + timedelta(1000)
+    assert.equal(await page.evaluate(() => localStorage.getItem('benri:date-calculator:days')), '1000');
+
+    // In English "1.000" would be read as one: the thousand must survive the switch.
+    await page.selectOption('#lang-select', 'en');
+    await page.waitForFunction(() => document.documentElement.lang === 'en' && document.querySelector('#tool-date-calculator [data-view="add"]'));
+    assert.equal(await ui.amount(3).inputValue(), '1000');
+    assert.equal(await ui.text('add', 'isoCode'), '2026-10-27');
+    assert.equal(await ui.text('add', 'distance'), '1,000 days');
+
+    // And the other way round: "1,000" typed in English is still a thousand in German.
+    await ui.amount(3).fill('2,000');
+    assert.equal(await ui.text('add', 'isoCode'), '2029-07-23'); // Python: date(2024,1,31) + timedelta(2000)
+    await page.selectOption('#lang-select', 'de');
+    await page.waitForFunction(() => document.documentElement.lang === 'de' && document.querySelector('#tool-date-calculator [data-view="add"]'));
+    assert.equal(await ui.amount(3).inputValue(), '2000');
+    assert.equal(await ui.text('add', 'isoCode'), '2029-07-23');
+
+    // Digits from other scripts and a typed minus sign come back as plain numbers.
+    await ui.amount(3).fill('١٢');
+    await ui.amount(2).fill('−3');
+    assert.equal(await ui.text('add', 'isoCode'), '2024-01-22'); // + 12 days − 3 weeks
+    await page.reload();
+    await page.waitForSelector(`${ROOT} [data-view="add"]`);
+    assert.deepEqual(await ui.view('add').locator('input[data-number]').evaluateAll((els) => els.map((el) => el.value)), ['', '', '-3', '12']);
+    assert.equal(await ui.text('add', 'isoCode'), '2024-01-22');
+  });
+});
+
+test('only dates, numbers and choices are remembered, never stray text', async () => {
+  await withSite({}, async (page) => {
+    const ui = driver(page);
+    await ui.date('between', 0).fill('2021-01-31');
+    await ui.date('between', 1).fill('2024-03-01');
+    await ui.view('between').locator('input[type="checkbox"]').check();
+    await ui.view('between').locator('select').selectOption('fri-sat');
+    await ui.mode(2);
+    await ui.date('about').fill('1990-07-15');
+    await ui.mode(1);
+    await ui.date('add').fill('2024-01-31');
+    await ui.view('add').locator('.segmented label').nth(1).click();
+    await ui.view('add').locator('input[type="checkbox"]').check();
+    await ui.amount(0).fill('2');
+    // Something pasted into a number box by mistake is neither used nor kept.
+    for (const [index, junk] of [
+      [1, 'hunter2!'],
+      [2, '😀'],
+      [3, '1.5'],
+    ]) {
+      await ui.amount(index).fill(junk);
+      assert.equal(await ui.amount(index).getAttribute('aria-invalid'), 'true', junk);
+    }
+    assert.equal(await ui.text('add', 'value'), '—');
+    const stored = await page.evaluate(() => Object.fromEntries(Object.entries(localStorage).filter(([key]) => key.startsWith('benri:date-calculator:'))));
+    assert.deepEqual(stored, {
+      'benri:date-calculator:mode': '"add"',
+      'benri:date-calculator:start': '"2021-01-31"',
+      'benri:date-calculator:end': '"2024-03-01"',
+      'benri:date-calculator:includeEnd': 'true',
+      'benri:date-calculator:weekend': '"fri-sat"',
+      'benri:date-calculator:aboutDate': '"1990-07-15"',
+      'benri:date-calculator:addDate': '"2024-01-31"',
+      'benri:date-calculator:op': '"subtract"',
+      'benri:date-calculator:business': 'true',
+      'benri:date-calculator:years': '2',
+    });
+    assert.doesNotMatch(JSON.stringify(await page.evaluate(() => ({ ...localStorage }))), /hunter2|😀/);
+
+    // Tampered or stale storage is ignored rather than shown.
+    await page.evaluate(() => {
+      localStorage.setItem('benri:date-calculator:years', '"<b>12</b>"');
+      localStorage.setItem('benri:date-calculator:months', '1.5');
+      localStorage.setItem('benri:date-calculator:weeks', '1e300');
+      localStorage.setItem('benri:date-calculator:days', '{"a":1}');
+      localStorage.setItem('benri:date-calculator:addDate', '"2023-02-29"');
+      localStorage.setItem('benri:date-calculator:mode', '"nonsense"');
+      localStorage.setItem('benri:date-calculator:weekend', '"mon"');
+      localStorage.setItem('benri:date-calculator:op', '"multiply"');
+    });
+    await page.reload();
+    await page.waitForSelector(`${ROOT} [data-view="between"]`);
+    assert.equal(await ui.view('between').isVisible(), true);
+    assert.equal(await ui.view('between').locator('select').inputValue(), 'sat-sun');
+    await ui.mode(1);
+    assert.deepEqual(await ui.view('add').locator('input[data-number]').evaluateAll((els) => els.map((el) => el.value)), ['', '', '', '']);
+    assert.equal(await ui.date('add').inputValue(), '2026-03-10'); // falls back to today
+    assert.equal(await ui.view('add').locator('.segmented input').nth(0).isChecked(), true);
+    assert.equal(await ui.text('add', 'isoCode'), '2026-03-10');
+    assert.doesNotMatch(await page.locator(ROOT).innerText(), /NaN|undefined|Invalid|<b>/);
+  });
+});
+
+test('the whole supported range on screen, in either order', async () => {
+  await withSite({}, async (page) => {
+    const ui = driver(page);
+    await ui.date('between', 0).fill('9999-12-31');
+    await ui.date('between', 1).fill('0001-01-01');
+    await ui.view('between').locator('input[type="checkbox"]').check();
+    assert.equal(await ui.text('between', 'label'), 'From Mon, Jan 1, 1 to Fri, Dec 31, 9999, counting both days');
+    assert.equal(await ui.text('between', 'value'), '3,652,059 days');
+    assert.equal(await ui.text('between', 'calendar'), '9,999 years');
+    assert.equal(await ui.text('between', 'weeks'), '521,722 weeks, 5 days');
+    assert.equal(await ui.text('between', 'workdays'), '2,608,615');
+    assert.equal(await ui.text('between', 'weekendDays'), '1,043,444');
+    assert.equal(await ui.text('between', 'hours'), '87,649,416');
+    assert.equal(await ui.text('between', 'minutes'), '5,258,964,960');
+    assert.equal(await ui.out('between', 'reversed').isVisible(), true);
+    await ui.view('between').locator('select').selectOption('sun');
+    assert.equal(await ui.text('between', 'workdays'), '3,130,337');
+
+    await ui.mode(1);
+    await ui.date('add').fill('0001-01-01');
+    await ui.amount(3).fill('3652058');
+    assert.equal(await ui.text('add', 'isoCode'), '9999-12-31');
+    assert.equal(await ui.text('add', 'value'), 'Friday, December 31, 9999');
+    await ui.amount(3).fill('3652059');
+    assert.equal(await ui.text('add', 'value'), '—');
+    assert.equal(await ui.out('add', 'problem').isVisible(), true);
+    await ui.view('add').locator('.segmented label').nth(1).click(); // subtract from the very first day
+    await ui.amount(3).fill('1');
+    assert.equal(await ui.out('add', 'problem').isVisible(), true);
+    await ui.amount(3).fill('-1'); // minus a minus: one day forward
+    assert.equal(await ui.text('add', 'isoCode'), '0001-01-02');
+    assert.equal(await ui.text('add', 'value'), 'Tuesday, January 2, 1');
+  });
+});
+
+test('Hindi tells yesterday from tomorrow', async () => {
+  // Hindi uses कल for both (and परसों for two days either way), so those are counted out in days.
+  await withSite({ lang: 'hi' }, async (page) => {
+    const ui = driver(page);
+    await ui.mode(2);
+    const relative = async (date) => {
+      await ui.date('about').fill(date);
+      return ui.text('about', 'relative');
+    };
+    const [dayBefore, yesterday, today, tomorrow, dayAfter] = [await relative('2026-03-08'), await relative('2026-03-09'), await relative('2026-03-10'), await relative('2026-03-11'), await relative('2026-03-12')];
+    assert.equal(today, 'आज');
+    assert.equal(yesterday, '1 दिन पहले');
+    assert.equal(tomorrow, '1 दिन में');
+    assert.equal(dayBefore, '2 दिन पहले');
+    assert.equal(dayAfter, '2 दिन में');
+  });
+  // Languages whose words are unambiguous keep them.
+  for (const [lang, words] of Object.entries({ ja: ['一昨日', '昨日', '今日', '明日', '明後日'], es: ['anteayer', 'ayer', 'hoy', 'mañana', 'pasado mañana'], ar: ['أول أمس', 'أمس', 'اليوم', 'غدًا', 'بعد الغد'] })) {
+    await withSite({ lang }, async (page) => {
+      const ui = driver(page);
+      await ui.mode(2);
+      const seen = [];
+      for (const date of ['2026-03-08', '2026-03-09', '2026-03-10', '2026-03-11', '2026-03-12']) {
+        await ui.date('about').fill(date);
+        seen.push(await ui.text('about', 'relative'));
+      }
+      assert.deepEqual(seen, words, lang);
+      assert.equal(new Set(seen).size, 5, lang);
+    });
+  }
+});
+
+test('the two copy buttons say what they copy; Korean dates wrap between words', async () => {
+  await withSite({ lang: 'ko', viewport: { width: 320, height: 640 } }, async (page) => {
+    const ui = driver(page);
+    await ui.mode(1);
+    await ui.date('add').fill('2024-01-31');
+    const names = await ui.view('add').getByRole('button').evaluateAll((els) => els.filter((el) => el.querySelector('svg')).map((el) => el.getAttribute('aria-label')));
+    assert.deepEqual(names, ['날짜 복사', 'ISO 형식 날짜 복사']);
+    // The visible word stays part of the accessible name (for voice control).
+    assert.equal(await ui.view('add').getByRole('button', { name: '날짜 복사', exact: true }).innerText(), '복사');
+    // "2024년 1월 31일 수요일" is too wide for a phone: it breaks at a space, never inside a word.
+    const value = ui.out('add', 'value');
+    assert.equal(await value.innerText(), '2024년 1월 31일 수요일');
+    assert.equal(await value.evaluate((el) => getComputedStyle(el).wordBreak), 'keep-all');
+    const lines = await value.evaluate((el) => {
+      const range = document.createRange();
+      const node = el.firstChild;
+      const tops = [];
+      for (let i = 0; i < node.length; i += 1) {
+        range.setStart(node, i);
+        range.setEnd(node, i + 1);
+        const rect = range.getClientRects()[0];
+        if (rect && rect.width > 0) tops.push([node.data[i], Math.round(rect.top)]);
+      }
+      const out = [];
+      let last = null;
+      for (const [ch, top] of tops) {
+        if (top !== last) out.push('');
+        out[out.length - 1] += ch;
+        last = top;
+      }
+      return out.map((line) => line.trim());
+    });
+    assert.ok(lines.length >= 2, `expected the date to wrap at 320 px, got ${JSON.stringify(lines)}`);
+    assert.equal(lines.join(' '), '2024년 1월 31일 수요일');
+    const widths = await page.evaluate(() => [document.documentElement.scrollWidth, window.innerWidth]);
+    assert.ok(widths[0] <= widths[1]);
+  });
+});
+
+test('leaving the tool stops its timers and listeners', async () => {
+  const site = await open({ contextOptions: { timezoneId: 'UTC' } });
+  try {
+    await site.page.addInitScript(() => {
+      const timers = new Set();
+      const { setInterval: si, clearInterval: ci, setTimeout: st, clearTimeout: ct } = window;
+      window.setInterval = (...args) => {
+        const id = si(...args);
+        timers.add(`i${id}`);
+        return id;
+      };
+      window.clearInterval = (id) => {
+        timers.delete(`i${id}`);
+        return ci(id);
+      };
+      window.setTimeout = (fn, ms, ...rest) => {
+        const id = st(
+          (...a) => {
+            timers.delete(`t${id}`);
+            fn(...a);
+          },
+          ms,
+          ...rest,
+        );
+        timers.add(`t${id}`);
+        return id;
+      };
+      window.clearTimeout = (id) => {
+        timers.delete(`t${id}`);
+        return ct(id);
+      };
+      window.__timers = timers;
+      window.__visibility = 0;
+      const add = document.addEventListener.bind(document);
+      const remove = document.removeEventListener.bind(document);
+      document.addEventListener = (type, ...rest) => {
+        if (type === 'visibilitychange') window.__visibility += 1;
+        return add(type, ...rest);
+      };
+      document.removeEventListener = (type, ...rest) => {
+        if (type === 'visibilitychange') window.__visibility -= 1;
+        return remove(type, ...rest);
+      };
+    });
+    await site.goto('');
+    await site.page.waitForTimeout(300); // let the shell's own start-up timers finish
+    const before = await site.page.evaluate(() => [window.__timers.size, window.__visibility]);
+    for (let round = 0; round < 4; round += 1) {
+      await site.page.evaluate(() => {
+        location.hash = '#/date-calculator';
+      });
+      await site.page.waitForSelector(`${ROOT} > *`);
+      const ui = driver(site.page);
+      assert.equal(await site.page.locator(`${ROOT} .segmented`).count(), 2, 'one mode switch and one add/subtract switch');
+      assert.equal(await site.page.locator(`${ROOT} [role="status"]`).count(), 1);
+      await ui.date('between', 1).fill(`2030-01-0${round + 1}`); // queues an announcement
+      assert.deepEqual(await site.page.evaluate(() => [window.__timers.size > 0, window.__visibility]), [true, before[1] + 1]);
+      await site.page.evaluate(() => {
+        location.hash = '#/';
+      });
+      await site.page.waitForSelector('#tool-tray a');
+      // Straight away, not after the announcement delay has run out.
+      assert.deepEqual(await site.page.evaluate(() => [window.__timers.size, window.__visibility]), before, `round ${round}`);
+    }
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('emptying a broken date box by hand clears its error at once', async () => {
+  await withSite({}, async (page) => {
+    const ui = driver(page);
+    const end = ui.date('between', 1);
+    const error = ui.view('between').locator('.error').nth(1);
+    await end.fill('2024-02-28');
+    await end.focus();
+    await page.keyboard.press('Backspace'); // the month is gone: mm/28/2024
+    await ui.view('between').getByRole('button', { name: 'Swap the dates' }).focus();
+    assert.equal(await end.getAttribute('aria-invalid'), 'true');
+    assert.equal(await error.isVisible(), true);
+    // Back in the box, clearing the day leaves it half filled in: still wrong.
+    await end.focus();
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('Backspace');
+    assert.equal(await end.getAttribute('aria-invalid'), 'true');
+    // Clearing the year too leaves an empty box, which is not an error. The
+    // browser sends no input event for this (the value was '' throughout).
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('Backspace');
+    assert.equal(await end.evaluate((el) => el.validity.badInput), false);
+    assert.equal(await end.evaluate((el) => document.activeElement === el), true);
+    assert.equal(await end.getAttribute('aria-invalid'), null);
+    assert.equal(await end.getAttribute('aria-describedby'), null);
+    assert.equal(await error.isVisible(), false);
+    assert.equal(await ui.text('between', 'value'), '—');
+  });
+});
+
+test('dates before the Gregorian calendar say how they are counted', async () => {
+  // The calendar began on Friday 15 October 1582, the day after Thursday 4 October (Julian).
+  assert.deepEqual(GREGORIAN_START, { y: 1582, m: 10, d: 15 });
+  assert.equal(isBeforeGregorian(D('1582-10-15')), false);
+  assert.equal(isBeforeGregorian(D('1582-10-14')), true);
+  assert.equal(isBeforeGregorian(D('1582-11-01')), false);
+  assert.equal(isBeforeGregorian(D('1583-01-01')), false);
+  assert.equal(isBeforeGregorian(D('1581-12-31')), true);
+  assert.equal(isBeforeGregorian(D('0001-01-01')), true);
+  assert.equal(isBeforeGregorian(D('9999-12-31')), false);
+
+  const english = 'The Gregorian calendar began on October 15, 1582. Earlier dates are worked out by running it backwards, so they do not match dates in records from that time, which used other calendars such as the Julian one.';
+  await withSite({}, async (page) => {
+    const ui = driver(page);
+    const note = (name) => ui.out(name, 'oldCalendar');
+    // Between two dates: the earlier date decides, whichever box it is in.
+    await ui.date('between', 0).fill('1582-10-15');
+    await ui.date('between', 1).fill('2024-01-01');
+    assert.equal(await ui.text('between', 'value'), '161,150 days'); // Python: (date(2024,1,1) - date(1582,10,15)).days
+    assert.equal(await note('between').isVisible(), false);
+    await ui.date('between', 0).fill('1582-10-14');
+    assert.equal(await ui.text('between', 'value'), '161,151 days');
+    assert.equal(await note('between').isVisible(), true);
+    assert.equal(await note('between').innerText(), english);
+    await ui.view('between').getByRole('button', { name: 'Swap the dates' }).click();
+    assert.equal(await note('between').isVisible(), true);
+    await ui.date('between', 1).fill('');
+    assert.equal(await note('between').isVisible(), false); // no answer, no notes
+
+    // Add or subtract: the starting date or the answer.
+    await ui.mode(1);
+    await ui.date('add').fill('1600-01-01');
+    assert.equal(await note('add').isVisible(), false);
+    await ui.view('add').locator('.segmented label').nth(1).click();
+    await ui.amount(0).fill('100');
+    assert.equal(await ui.text('add', 'isoCode'), '1500-01-01');
+    assert.equal(await ui.text('add', 'value'), 'Monday, January 1, 1500'); // Python: date(1500,1,1) is a Monday (proleptic)
+    assert.equal(await note('add').isVisible(), true);
+    assert.equal(await note('add').innerText(), english);
+    await ui.amount(0).fill('17');
+    assert.equal(await ui.text('add', 'isoCode'), '1583-01-01');
+    assert.equal(await note('add').isVisible(), false);
+    await ui.date('add').fill('1400-06-15');
+    await ui.view('add').locator('.segmented label').nth(0).click();
+    await ui.amount(0).fill('500');
+    assert.equal(await ui.text('add', 'isoCode'), '1900-06-15');
+    assert.equal(await note('add').isVisible(), true); // it started before the calendar did
+    await ui.amount(0).fill('x');
+    assert.equal(await note('add').isVisible(), false);
+
+    // About a date.
+    await ui.mode(2);
+    await ui.date('about').fill('1492-10-12');
+    assert.equal(await ui.text('about', 'value'), 'Wednesday'); // proleptic Gregorian; the Julian 12 October 1492 was a Friday
+    assert.equal(await ui.out('about', 'dayOfYear').innerText(), '286');
+    assert.equal(await ui.out('about', 'isoWeek').innerText(), '41');
+    assert.equal(await note('about').isVisible(), true);
+    assert.equal(await note('about').innerText(), english);
+    await ui.date('about').fill('1582-10-15');
+    assert.equal(await ui.text('about', 'value'), 'Friday');
+    assert.equal(await note('about').isVisible(), false);
+    await ui.date('about').fill('');
+    assert.equal(await note('about').isVisible(), false);
+  });
+  // The date inside the note is written the way each language writes dates.
+  for (const [lang, date] of Object.entries({ de: '15. Oktober 1582', ja: '1582年10月15日', ar: '15 أكتوبر 1582', fr: '15 octobre 1582' })) {
+    await withSite({ lang, viewport: { width: 320, height: 640 } }, async (page) => {
+      const ui = driver(page);
+      await ui.mode(2);
+      await ui.date('about').fill('1066-10-14');
+      const text = await ui.out('about', 'oldCalendar').innerText();
+      assert.ok(text.includes(date), `${lang}: ${text}`);
+      assert.doesNotMatch(text, /\{|\}|October/, lang);
+      const widths = await page.evaluate(() => [document.documentElement.scrollWidth, window.innerWidth]);
+      assert.ok(widths[0] <= widths[1], lang);
+    });
+  }
+});
+
+test('each view has one heading, and a bad amount is read out', async () => {
+  await withSite({}, async (page) => {
+    const ui = driver(page);
+    for (const [index, name] of [
+      [0, 'Between two dates'],
+      [1, 'Add or subtract'],
+      [2, 'About a date'],
+    ]) {
+      await ui.mode(index);
+      // Views that are not on screen are hidden from assistive technology too.
+      const headings = page.locator(ROOT).getByRole('heading');
+      assert.deepEqual(await headings.allInnerTexts(), [name]);
+      assert.equal(await headings.first().evaluate((el) => el.tagName), 'H2');
+      // It comes before the first control of the view.
+      const first = await ui.view(['between', 'add', 'about'][index]).evaluate((el) => {
+        const heading = el.querySelector('h2');
+        const control = el.querySelector('input, select, button');
+        return Boolean(heading.compareDocumentPosition(control) & Node.DOCUMENT_POSITION_FOLLOWING);
+      });
+      assert.equal(first, true, name);
+    }
+    assert.equal(await page.locator('h1').count(), 1);
+
+    await ui.mode(1);
+    const status = page.locator(`${ROOT} [role="status"]`);
+    await ui.date('add').fill('2024-01-31');
+    await ui.amount(2).fill('1.5');
+    assert.equal(await ui.text('add', 'value'), '—');
+    await page.waitForFunction((sel) => /Weeks\s+Use whole numbers, such as 3 or 12\./.test(document.querySelector(sel).textContent), `${ROOT} [role="status"]`);
+    // The first box that is wrong is the one named.
+    await ui.amount(0).fill('abc');
+    await page.waitForFunction((sel) => /Years\s+Use whole numbers/.test(document.querySelector(sel).textContent), `${ROOT} [role="status"]`);
+    await ui.amount(0).fill('');
+    await ui.amount(2).fill('2');
+    await page.waitForFunction((sel) => /Resulting date\s+Wednesday, February 14, 2024/.test(document.querySelector(sel).textContent), `${ROOT} [role="status"]`);
+    assert.equal(await status.count(), 1);
+  });
+});
+
+test('mounts in browsers that have no Object.hasOwn (before 2022)', async () => {
+  const site = await open({ contextOptions: { timezoneId: 'UTC' } });
+  try {
+    await site.page.addInitScript(() => {
+      delete Object.hasOwn;
+    });
+    await site.page.clock.setFixedTime(NOON);
+    await site.goto('date-calculator');
+    assert.equal(await site.page.evaluate(() => typeof Object.hasOwn), 'undefined');
+    const ui = driver(site.page);
+    await ui.date('between', 1).fill('2026-03-17');
+    assert.equal(await ui.text('between', 'value'), '7 days');
+    await ui.view('between').locator('select').selectOption('fri-sat');
+    assert.equal(await ui.text('between', 'workdays'), '5'); // Tue 10 … Mon 16: Friday and Saturday off
+    await site.page.reload();
+    await site.page.waitForSelector(`${ROOT} [data-view="between"]`);
+    assert.equal(await ui.view('between').locator('select').inputValue(), 'fri-sat');
+    assert.equal(await ui.text('between', 'workdays'), '5');
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('nothing stale is read out once the answer has gone', async () => {
+  await withSite({}, async (page) => {
+    const ui = driver(page);
+    const status = page.locator(`${ROOT} [role="status"]`);
+    await ui.date('between', 0).fill('2024-01-01');
+    await ui.date('between', 1).fill('2024-01-31'); // "30 days" waits to be read out…
+    await ui.date('between', 1).fill(''); // …but the answer is gone before it is
+    assert.equal(await ui.text('between', 'value'), '—');
+    await page.waitForTimeout(1200);
+    assert.equal(await status.innerText(), '');
+
+    // A box left unreadable queues its error. "Today" mends the box, so the
+    // error must not be announced afterwards.
+    await ui.date('between', 0).fill('');
+    const end = ui.date('between', 1);
+    await end.focus();
+    await page.keyboard.type('0230');
+    await ui.todayButton('between', 1).click();
+    assert.equal(await end.inputValue(), '2026-03-10');
+    assert.equal(await end.getAttribute('aria-invalid'), null);
+    await page.waitForTimeout(1200);
+    assert.equal(await status.innerText(), '');
+
+    // An answer that is still there is read out as before.
+    await ui.date('between', 0).fill('2026-03-01');
+    await page.waitForFunction((sel) => /9 days/.test(document.querySelector(sel).textContent), `${ROOT} [role="status"]`);
   });
 });

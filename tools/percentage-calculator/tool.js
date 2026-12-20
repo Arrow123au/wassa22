@@ -1,7 +1,8 @@
 // Percentage calculator: eight everyday percentage questions.
 //
 // All arithmetic is done on exact fractions (BigInt numerator / denominator),
-// read from the decimal the person typed, and rounded once, for display. So
+// read digit for digit from the decimal the person typed (never through a
+// floating-point number), and rounded once, for display. So
 // 10% of 0.3 is 0.03 and not 0.030000000000000002, 7 out of 100 is 7% and not
 // 7.000000000000001%, and a 15% tip on 6.70 is 1.005, which rounds to 1.01 the
 // way a person rounds it, not to 1.00 the way a float does.
@@ -55,6 +56,40 @@ export function rat(x) {
   if (e > 0) n *= pow10(e);
   else if (e < 0) d *= pow10(-e);
   return make(m[1] === '-' ? -n : n, d);
+}
+
+const DIGIT_ZEROS = [0x0660, 0x06f0, 0x0966, 0xff10]; // Arabic-Indic, Persian, Devanagari, full-width
+
+/**
+ * The number a person typed, as a plain decimal string ("-1234.56"). The
+ * shared reader decides what the text means in this language (is "1.234" one
+ * and a bit, or one thousand and something?); the same digits are then kept
+ * whole, because a double drops whatever comes after the 15th to 17th digit
+ * and "99999999999999.99" would come back as "…98". Returns null when the text
+ * is not a number.
+ */
+export function exactDecimal(text, locale = 'en') {
+  const value = parseLocaleNumber(text, locale);
+  if (!Number.isFinite(value)) return null;
+  let s = '';
+  for (const ch of String(text)) {
+    const cp = ch.codePointAt(0);
+    const zero = DIGIT_ZEROS.find((start) => cp >= start && cp <= start + 9);
+    s += zero ? String(cp - zero) : ch;
+  }
+  s = s
+    .replace(/[\s\u00a0\u202f\u2009'’_]/g, '')
+    .replace(/[\u2212\u2012\u2013\uff0d]/g, '-')
+    .replace(/[\u066b\uff0e\u3002]/g, '.')
+    .replace(/[\u066c\uff0c\u3001]/g, ',');
+  // Either the commas group and the dot is the decimal mark or the other way
+  // round: the right reading is the one that gives the value the shared
+  // reader arrived at.
+  for (const reading of [s.replace(/,/g, ''), s.replace(/\./g, '').replace(',', '.')]) {
+    const r = rat(reading);
+    if (r && Number(reading) === value && isZero(r) === (value === 0)) return reading;
+  }
+  return String(value);
 }
 
 /** floor(log10(|r|)) for a non-zero fraction. */
@@ -320,8 +355,13 @@ const BIDI_MARKS = /[\u200e\u200f\u061c\u2066-\u2069]/g;
 const SUPERSCRIPT = { '-': '⁻', 0: '⁰', 1: '¹', 2: '²', 3: '³', 4: '⁴', 5: '⁵', 6: '⁶', 7: '⁷', 8: '⁸', 9: '⁹' };
 const superscript = (n) => Array.from(String(n), (ch) => SUPERSCRIPT[ch]).join('');
 
-// People type "15%" into a percentage box and "$80" into a price box.
-const tidy = (text) => String(text).replace(/[%\u066a\uff05\ufe6a\p{Sc}]/gu, '').trim();
+// People type "15%" into a percentage box and "$80" into a price box, and an
+// Arabic keyboard writes its own comma (،) where others write ",".
+const tidy = (text) =>
+  String(text)
+    .replace(/[%\u066a\uff05\ufe6a\p{Sc}]/gu, '')
+    .replace(/\u060c/g, ',')
+    .trim();
 
 function decimalMark(locale) {
   try {
@@ -335,11 +375,24 @@ function decimalMark(locale) {
 // German. When the language changes, numbers already typed are rewritten the
 // way the new language writes them, so they keep their value.
 function relocalise(text, from, to) {
-  const n = parseLocaleNumber(tidy(text), from);
-  if (!Number.isFinite(n)) return text;
-  const s = String(n);
+  const s = exactDecimal(tidy(text), from);
+  if (s == null) return text;
   return /e/i.test(s) ? s : s.replace('.', decimalMark(to));
 }
+
+// A locale tag read back from storage is only trusted if Intl knows it.
+function knownLocale(tag) {
+  try {
+    return typeof tag === 'string' && Intl.NumberFormat.supportedLocalesOf(tag).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+// The box that holds the price in each money question.
+const MONEY_BOX = { discount: 'price', tip: 'bill', untax: 'gross' };
+// Figures in the grid step down in size rather than break in the middle.
+const FIGURE_SIZES = ['', 'var(--step-1)', 'var(--step-0)'];
 
 export default {
   mount(root, ctx) {
@@ -362,7 +415,7 @@ export default {
         if (typeof v === 'string') state.values[mode][f.key] = v.slice(0, MAX_LEN);
       }
     }
-    const savedLocale = typeof old.locale === 'string' ? old.locale : null;
+    const savedLocale = knownLocale(old.locale) ? old.locale : null;
     if (savedLocale && savedLocale !== ctx.locale && decimalMark(savedLocale) !== decimalMark(ctx.locale)) {
       for (const mode of MODES) {
         for (const key of Object.keys(state.values[mode])) {
@@ -373,8 +426,15 @@ export default {
     const save = () => store.set('state', { ...state, locale: ctx.locale });
     if (savedLocale && savedLocale !== ctx.locale) save();
 
-    // Yen and won have no smaller unit, so prices start without decimals there.
-    const places = () => state.decimals ?? (ctx.lang === 'ja' || ctx.lang === 'ko' ? 0 : 2);
+    // Yen and won have no smaller unit, so prices start without decimals there
+    // — until the price typed has some (a bill of 84.50 is not in yen).
+    function places() {
+      if (state.decimals != null) return state.decimals;
+      if (ctx.lang !== 'ja' && ctx.lang !== 'ko') return 2;
+      const key = MONEY_BOX[state.mode];
+      const r = key && inputs[key] ? readField(key) : {};
+      return r.ok && (r.x.d !== 1n || /\.\d/.test(r.text)) ? 2 : 0;
+    }
 
     // ------------------------------------------------------- formatting --
     // A rounded figure in the current language. `percent` adds the percent
@@ -403,9 +463,17 @@ export default {
     const WIDE = { sig: 15, maxDecimals: 15 };
     // A number as the person entered it, for sentences and formulas.
     const typed = (value, options) => numText(toDisplay(rat(value), WIDE), options);
-    const operand = (value) => (value < 0 ? `(${typed(value)})` : typed(value));
-    // Kept left-to-right and in one piece inside a sentence in any language.
-    const iso = (text) => `${LRI}${text}${PDI}`;
+    // In a formula, a negative number and one written as m × 10^n go in
+    // brackets, so "1 ÷ (2 × 10⁻⁷)" cannot be read as "(1 ÷ 2) × 10⁻⁷".
+    const operand = (value) => {
+      const dec = toDisplay(rat(value), WIDE);
+      const text = numText(dec);
+      return sign(rat(value)) < 0 || dec.exponent != null ? `(${text})` : text;
+    };
+    // Kept left-to-right and in one piece inside a right-to-left sentence.
+    // Left-to-right languages need no marks, and get none: the text stays
+    // clean for screen readers, for searching the page and for copying.
+    const iso = ctx.dir === 'rtl' ? (text) => `${LRI}${text}${PDI}` : (text) => text;
     const percentLetter = (letter) => fmt.number(0.01, { style: 'percent' }).replace('1', letter);
     const inSentence = (value, letter, percent = false) => iso(value == null ? (percent ? percentLetter(letter) : letter) : typed(value, { percent }));
     const money = (r) => ({ dec: toDisplay(r, { decimals: places() }), fixed: true });
@@ -418,6 +486,7 @@ export default {
     let inputs = {};
     let errorEls = {};
     let presetButtons = [];
+    let decimalsSelect = null;
 
     const modeSelect = select(
       MODES.map((mode) => ({ value: mode, label: t(`m_${mode}`) })),
@@ -532,6 +601,7 @@ export default {
           },
         },
       );
+      decimalsSelect = control;
       return field(t('f_decimals'), control);
     }
 
@@ -540,31 +610,33 @@ export default {
       inputs = {};
       errorEls = {};
       presetButtons = [];
+      decimalsSelect = null;
       heading.textContent = question();
       const f = Object.fromEntries(FIELDS[state.mode].map((def) => [def.key, makeField(def)]));
 
       switch (state.mode) {
-        case 'adjust':
-          fieldsBox.append(
-            segmented(
-              t('actLabel'),
-              [
-                { value: 'up', label: t('act_increase') },
-                { value: 'down', label: t('act_decrease') },
-              ],
-              {
-                value: state.dir,
-                onchange: (dir) => {
-                  state.dir = dir === 'down' ? 'down' : 'up';
-                  save();
-                  heading.textContent = question();
-                  update();
-                },
+        case 'adjust': {
+          const choice = segmented(
+            t('actLabel'),
+            [
+              { value: 'up', label: t('act_increase') },
+              { value: 'down', label: t('act_decrease') },
+            ],
+            {
+              value: state.dir,
+              onchange: (dir) => {
+                state.dir = dir === 'down' ? 'down' : 'up';
+                save();
+                heading.textContent = question();
+                update();
               },
-            ),
-            line(f.number, f.percent),
+            },
           );
+          // As tall as every other control, so it is as easy to hit on a phone.
+          for (const label of choice.querySelectorAll('label')) label.style.minBlockSize = 'var(--control-h)';
+          fieldsBox.append(choice, line(f.number, f.percent));
           break;
+        }
         case 'discount':
           fieldsBox.append(line(f.price, f.off), line(f.off2, f.tax), line(narrow(decimalsField())));
           break;
@@ -626,8 +698,8 @@ export default {
       const raw = tidy(inputs[key].value);
       // Nothing yet, or the first keystroke of "-5" or ",5".
       if (raw === '' || /^[-+\u2212.,]$/.test(raw)) return { empty: true };
-      const value = parseLocaleNumber(raw, ctx.locale);
-      return Number.isFinite(value) ? { ok: true, value } : { invalid: true };
+      const text = exactDecimal(raw, ctx.locale);
+      return text == null ? { invalid: true } : { ok: true, text, x: rat(text) };
     }
 
     function setError(key, message) {
@@ -639,10 +711,11 @@ export default {
       el.hidden = !message;
     }
 
-    // Values that are present and sensible, and whether that is all of the
-    // ones the question needs.
+    // Values that are present and sensible (as exact fractions), and whether
+    // that is all of the ones the question needs.
     function gather() {
       const vals = {};
+      const errors = {};
       let ready = true;
       let touched = false;
       for (const def of FIELDS[state.mode]) {
@@ -650,23 +723,25 @@ export default {
         let message = '';
         if (r.invalid) message = t('errNumber', { example });
         else if (r.ok) {
-          if (def.check === 'pct100' && (r.value < 0 || r.value > 100)) message = t('errPercentRange');
-          else if (def.check === 'nonneg' && r.value < 0) message = t('errNotNegative');
-          else if (def.check === 'people' && (!Number.isInteger(r.value) || r.value < 1)) message = t('errPeople');
+          if (def.check === 'pct100' && (sign(r.x) < 0 || sign(sub(r.x, HUNDRED)) > 0)) message = t('errPercentRange');
+          else if (def.check === 'nonneg' && sign(r.x) < 0) message = t('errNotNegative');
+          else if (def.check === 'people' && (r.x.d !== 1n || r.x.n < 1n)) message = t('errPeople');
         }
         setError(def.key, message);
         if (inputs[def.key].value.trim() !== (def.initial || '')) touched = true;
-        if (message) ready = false;
-        else if (r.ok) vals[def.key] = r.value;
+        if (message) {
+          ready = false;
+          errors[def.key] = message;
+        } else if (r.ok) vals[def.key] = r.x;
         else if (!def.optional) ready = false;
       }
-      return { vals, ready, touched };
+      return { vals, errors, ready, touched };
     }
 
     // ----------------------------------------------------------- answers --
     function compute() {
-      const { vals, ready, touched } = gather();
-      const out = { label: '', value: null, strong: '', formula: null, notes: [], stats: [], message: '', touched };
+      const { vals, errors, ready, touched } = gather();
+      const out = { label: '', value: null, strong: '', formula: null, notes: [], stats: [], message: '', errors, touched };
       const general = (r) => ({ dec: toDisplay(r) });
       const stat = (key, label, text) => out.stats.push({ key, label, text });
 
@@ -702,7 +777,7 @@ export default {
           out.value = { dec: toDisplay(r.percent), percent: true, sign: true };
           out.strong = t(`dir_${r.direction}`);
           stat('difference', t('s_difference'), difference);
-          if (vals.from !== 0) out.formula = { left: `(${operand(vals.to)} − ${operand(vals.from)}) ÷ ${typed(Math.abs(vals.from))} × 100` };
+          if (!isZero(vals.from)) out.formula = { left: `(${operand(vals.to)} − ${operand(vals.from)}) ÷ ${operand(absolute(vals.from))} × 100` };
           break;
         }
         case 'adjust': {
@@ -719,36 +794,39 @@ export default {
         case 'discount': {
           out.label = t('r_final');
           if (!ready) break;
-          const off2 = vals.off2 ?? 0;
-          const tax = vals.tax ?? 0;
+          const off2 = vals.off2 ?? ZERO;
+          const tax = vals.tax ?? ZERO;
+          const stacked = sign(off2) > 0;
+          const taxed = sign(tax) > 0;
           const r = discountPrice(vals.price, vals.off, off2, tax);
           out.value = money(r.final);
           let left = `${operand(vals.price)} × (1 − ${operand(vals.off)} ÷ 100)`;
-          if (off2 > 0) left += ` × (1 − ${operand(off2)} ÷ 100)`;
-          if (tax > 0) left += ` × (1 + ${operand(tax)} ÷ 100)`;
+          if (stacked) left += ` × (1 − ${operand(off2)} ÷ 100)`;
+          if (taxed) left += ` × (1 + ${operand(tax)} ÷ 100)`;
           out.formula = { left };
-          stat('saved', t(tax > 0 ? 's_savedBeforeTax' : 's_saved'), moneyText(r.saved));
-          if (off2 > 0) stat('totalOff', t('s_totalOff'), numText(toDisplay(r.totalOff), { percent: true }));
-          if (tax > 0) {
+          stat('saved', t(taxed ? 's_savedBeforeTax' : 's_saved'), moneyText(r.saved));
+          if (stacked) stat('totalOff', t('s_totalOff'), numText(toDisplay(r.totalOff), { percent: true }));
+          if (taxed) {
             stat('beforeTax', t('r_net'), moneyText(r.discounted));
             stat('taxAmount', t('s_taxAmount'), moneyText(r.taxAmount));
           }
           break;
         }
         case 'tip': {
-          const people = vals.people ?? 1;
-          const tip = vals.tip ?? 0;
-          out.label = people > 1 ? t('r_perPerson') : t('r_total');
+          const people = vals.people ?? ONE;
+          const tip = vals.tip ?? ZERO;
+          const several = people.n > 1n;
+          out.label = several ? t('r_perPerson') : t('r_total');
           if (!ready) break;
           const r = tipSplit(vals.bill, tip, people, state.step);
           out.value = money(r.perPerson);
-          let left = tip > 0 ? `${operand(vals.bill)} + ${operand(vals.bill)} × ${operand(tip)} ÷ 100` : '';
-          if (people > 1) left = left ? `(${left}) ÷ ${operand(people)}` : `${operand(vals.bill)} ÷ ${operand(people)}`;
+          let left = sign(tip) > 0 ? `${operand(vals.bill)} + ${operand(vals.bill)} × ${operand(tip)} ÷ 100` : '';
+          if (several) left = left ? `(${left}) ÷ ${operand(people)}` : `${operand(vals.bill)} ÷ ${operand(people)}`;
           if (left) out.formula = r.rounded ? { left, right: money(r.share) } : { left };
           if (r.rounded) out.notes.push(t('roundedNote', { amount: iso(moneyText(r.share)) }));
           stat('tip', t('s_tip'), moneyText(r.tipAmount));
-          if (people > 1 || r.rounded) stat('total', t('s_totalBill'), moneyText(r.total));
-          if (people > 1 && r.rounded) stat('collected', t('s_collected'), moneyText(r.collected));
+          if (several || r.rounded) stat('total', t('s_totalBill'), moneyText(r.total));
+          if (several && r.rounded) stat('collected', t('s_collected'), moneyText(r.collected));
           if (r.rounded) stat('extra', t('s_extra'), moneyText(r.extra));
           break;
         }
@@ -778,7 +856,7 @@ export default {
       return out;
     }
 
-    function update() {
+    function update({ silent = false } = {}) {
       const out = compute();
       labelEl.textContent = out.label;
 
@@ -817,16 +895,48 @@ export default {
       if (out.message) detail.append(h('p', { dataset: { role: 'message' } }, out.message));
       if (!out.value && !out.message) detail.append(h('p', { class: 'note', dataset: { role: 'empty' } }, t('empty')));
 
+      fitFigures();
+
+      const tip = presetButtons.length ? readField('tip') : {};
       for (const { preset, button } of presetButtons) {
-        const r = readField('tip');
-        const on = Boolean(r.ok) && r.value === preset;
+        const on = Boolean(tip.ok) && tip.x.d === 1n && tip.x.n === BigInt(preset);
         button.setAttribute('aria-pressed', String(on));
         button.classList.toggle('btn--primary', on);
       }
+      // Until the person picks a number of decimals, the box shows the one in use.
+      if (decimalsSelect && state.decimals == null) decimalsSelect.value = String(places());
       clearBtn.disabled = !out.touched;
 
-      announce(out.value ? `${out.label} ${valueText}`.replace(BIDI_MARKS, '') : out.message);
+      // Heard once typing pauses: the answer, or else what is in its way — the
+      // problem with the box being typed in first.
+      const problem = out.errors[document.activeElement?.dataset?.field] || Object.values(out.errors)[0] || '';
+      const heard = out.value ? [out.label, valueText, out.strong].filter(Boolean).join(' ') : out.message || problem;
+      if (!silent) announce(heard.replace(BIDI_MARKS, ''));
     }
+
+    // A long figure in the grid of extra results would otherwise wrap in the
+    // middle ("14,197.5" over "2"), which reads as two numbers.
+    function fitFigures() {
+      const figures = [...detail.querySelectorAll('[data-stat]')];
+      for (const size of FIGURE_SIZES) {
+        for (const figure of figures) figure.style.fontSize = size;
+        if (figures.every((figure) => figure.firstElementChild.getClientRects().length < 2)) break;
+      }
+    }
+    // Turning the phone changes how much room there is. The figures are fitted
+    // again on the next frame, so the observer is not answering its own change.
+    let fittedWidth = -1;
+    const resizeWatch =
+      typeof ResizeObserver === 'function'
+        ? new ResizeObserver(() => {
+            const width = detail.clientWidth;
+            if (width === fittedWidth) return;
+            fittedWidth = width;
+            requestAnimationFrame(() => {
+              if (alive) fitFigures();
+            });
+          })
+        : null;
 
     // -------------------------------------------------------------- page --
     root.append(
@@ -839,10 +949,13 @@ export default {
       status,
     );
     drawFields();
-    update();
+    // Numbers remembered from last time are shown, not read out unasked.
+    update({ silent: true });
+    resizeWatch?.observe(detail);
 
     return () => {
       alive = false;
+      resizeWatch?.disconnect();
     };
   },
 };

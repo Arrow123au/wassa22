@@ -8,7 +8,7 @@
 // time zone cannot move a result by a day. Only "today" looks at the visitor's
 // clock, and only to read their local calendar date.
 
-import { h, field, select, segmented, copyButton, numberInput, readNumber, debounce } from '../../assets/js/ui.js';
+import { h, field, select, segmented, copyButton, numberInput, readNumber } from '../../assets/js/ui.js';
 
 export const MIN_YEAR = 1;
 export const MAX_YEAR = 9999;
@@ -229,6 +229,18 @@ const AMOUNT_LIMIT = 1e9; // far beyond any real date, and keeps every sum an ex
 const FIRST_DAY = toDayNumber({ y: MIN_YEAR, m: 1, d: 1 });
 const LAST_DAY = toDayNumber({ y: MAX_YEAR, m: 12, d: 31 });
 
+/** The first day of the Gregorian calendar: the day after Thursday 4 October 1582 (Julian). */
+export const GREGORIAN_START = { y: 1582, m: 10, d: 15 };
+
+/**
+ * True for a date before the Gregorian calendar existed. Such a date is still
+ * worked out with Gregorian rules run backwards (the proleptic calendar), so it
+ * is not the date, or the weekday, that a document of the time would give.
+ */
+export function isBeforeGregorian(date) {
+  return compareDates(date, GREGORIAN_START) < 0;
+}
+
 /**
  * A date plus (or, with negative amounts, minus) years, months, weeks and days.
  * Years and months are applied first, with month-end clamping, then weeks and
@@ -301,14 +313,28 @@ export default {
       if (!shown.length) shown.push(parts[parts.length - 1]);
       return fmt.list(shown.map(([n, name]) => unit(n, name)), { type: 'unit', style: 'long' });
     };
+    // "yesterday", "in 3 days". Hindi has one word for yesterday and tomorrow
+    // (and one for two days either way), so where a language's word does not
+    // tell the past from the future the days are counted out instead.
+    const relativeDays = (n) => {
+      const words = fmt.relative(n, 'day', { numeric: 'auto' });
+      return n !== 0 && words === fmt.relative(-n, 'day', { numeric: 'auto' }) ? fmt.relative(n, 'day', { numeric: 'always' }) : words;
+    };
 
     // ---- screen-reader summary, sent once typing pauses ----
     const live = h('p', { class: 'visually-hidden', role: 'status' });
-    const say = debounce((label, value) => {
-      live.replaceChildren(h('span', null, label), ' ', h('span', null, value));
-    }, 800);
+    let sayTimer = 0;
+    const say = (label, value) => {
+      clearTimeout(sayTimer);
+      sayTimer = setTimeout(() => live.replaceChildren(h('span', null, label), ' ', h('span', null, value)), 800);
+    };
     const announce = (view, label, value) => {
       if (!quiet && view === mode) say(label, value);
+    };
+    // When the answer on screen goes back to "—", whatever was waiting to be
+    // read out is out of date: drop it rather than announce it late.
+    const silence = (view) => {
+      if (view === mode) clearTimeout(sayTimer);
     };
 
     // ---- small builders ----
@@ -337,11 +363,29 @@ export default {
       input.value = value;
       const error = h('p', { class: 'field__hint error', id: `${id}-error`, hidden: true }, t('dateError'));
       const save = () => {
-        store.set(key, input.value);
+        // Only a real date (or an emptied box) is remembered, never stray text.
+        store.set(key, parseISODate(input.value) ? input.value.trim() : '');
         onchange();
       };
       input.addEventListener('input', save);
       input.addEventListener('change', save);
+      // 30 February, or a day and month with no year, never reaches .value:
+      // the browser reports it only as badInput. Nothing is said while it is
+      // being typed; once the box is left like that, the error explains it.
+      const unreadable = () => Boolean(input.validity && input.validity.badInput);
+      let leftUnreadable = false;
+      input.addEventListener('blur', () => {
+        const now = unreadable();
+        if (now === leftUnreadable) return;
+        leftUnreadable = now;
+        onchange();
+        if (now && !quiet) say(labelText, t('dateError'));
+      });
+      // Emptying such a box one part at a time fires no input event (its value
+      // was '' all along), so look again after each key: an empty box is fine.
+      input.addEventListener('keyup', () => {
+        if (leftUnreadable && !unreadable()) onchange();
+      });
       const todayBtn = h(
         'button',
         {
@@ -371,7 +415,8 @@ export default {
         read() {
           const raw = input.value.trim();
           const date = parseISODate(raw);
-          const invalid = raw !== '' && !date;
+          if (!unreadable()) leftUnreadable = false;
+          const invalid = (raw !== '' && !date) || leftUnreadable;
           error.hidden = !invalid;
           if (invalid) {
             input.setAttribute('aria-invalid', 'true');
@@ -426,16 +471,25 @@ export default {
       return { el, cells, heads };
     }
 
+    // Each view starts with a heading only screen readers meet, so the form can
+    // be reached by jumping from heading to heading. Sighted people already see
+    // the same words on the selected tab just above.
+    const viewHeading = (text) => h('h2', { class: 'visually-hidden' }, text);
+
+    // Shown whenever a date from before the Gregorian calendar is involved.
+    const oldCalendarNote = () => h('p', { class: 'note', dataset: { out: 'oldCalendar' }, hidden: true }, t('noteOldCalendar', { date: longDate(GREGORIAN_START) }));
+
     function resultBlock() {
       const label = h('p', { class: 'result__label', dataset: { out: 'label' } });
       // An inline box: when a long written-out date wraps, the marker stroke
       // then runs under each line of text instead of under the block.
-      const value = h('span', { class: 'result__value', dataset: { out: 'value' }, style: { display: 'inline' } });
+      // Korean wraps between words here, not in the middle of "금요일".
+      const value = h('span', { class: 'result__value', dataset: { out: 'value' }, style: { display: 'inline', wordBreak: ctx.lang === 'ko' ? 'keep-all' : 'normal' } });
       return { el: h('div', { class: 'result' }, label, h('p', null, value)), label, value };
     }
 
     // ---- the weekend choice, shared by two views ----
-    let weekendKey = stored('weekend', 'sat-sun', (v) => Object.hasOwn(WEEKENDS, v));
+    let weekendKey = stored('weekend', 'sat-sun', (v) => Object.prototype.hasOwnProperty.call(WEEKENDS, v));
     const weekendSelects = [];
     const weekendOptions = [
       { value: 'sat-sun', label: capitalize(fmt.list([weekdayName(6), weekdayName(0)])) },
@@ -491,7 +545,8 @@ export default {
         ['minutes', t('rowMinutes')],
       ]);
       const countNote = h('p', { class: 'note' });
-      const notes = h('div', { class: 'stack stack--tight' }, countNote, h('p', { class: 'note' }, t('noteMonths')), h('p', { class: 'note' }, t('noteHolidays')));
+      const oldNote = oldCalendarNote();
+      const notes = h('div', { class: 'stack stack--tight' }, countNote, h('p', { class: 'note' }, t('noteMonths')), h('p', { class: 'note' }, t('noteHolidays')), oldNote);
 
       function update() {
         const a = start.read();
@@ -504,6 +559,7 @@ export default {
           result.label.textContent = t('betweenEmpty');
           result.value.textContent = DASH;
           reversedNote.hidden = true;
+          silence('between');
           return;
         }
         const r = between(a, b, { includeEnd: include.input.checked, weekend: WEEKENDS[weekendKey] });
@@ -524,6 +580,7 @@ export default {
         facts.cells.hours.textContent = fmt.number(r.hours);
         facts.cells.minutes.textContent = fmt.number(r.minutes);
         countNote.textContent = t(include.input.checked ? 'noteCountInclusive' : 'noteCountExclusive');
+        oldNote.hidden = !isBeforeGregorian(r.from);
         announce('between', result.label.textContent, result.value.textContent);
       }
 
@@ -533,6 +590,7 @@ export default {
         h(
           'div',
           { class: 'panel stack' },
+          viewHeading(t('modeBetween')),
           h('div', { class: 'row', style: { alignItems: 'flex-start' } }, start.wrap, end.wrap),
           h('div', { class: 'btn-row' }, swapBtn),
           include.wrap,
@@ -567,14 +625,19 @@ export default {
       const amountError = h('p', { class: 'field__hint error', id: `dc-amount-error-${uid}`, hidden: true }, t('wholeNumberError'));
       const inputs = {};
       const amountFields = AMOUNTS.map((key) => {
+        // The whole number is remembered, not the text: "1.000" is a thousand
+        // in German and one in English, and what is pasted here by mistake
+        // should not be kept at all.
+        const saved = store.get(key, null);
         inputs[key] = numberInput({
-          value: stored(key, '', (v) => typeof v === 'string' && v.length <= 12),
+          value: Number.isInteger(saved) && Math.abs(saved) <= AMOUNT_LIMIT ? String(saved) : '',
           allowNegative: false,
           inputmode: 'numeric',
           placeholder: '0',
           maxlength: '12',
-          oninput: () => {
-            store.set(key, inputs[key].value);
+          oninput: (n) => {
+            if (Number.isInteger(n) && Math.abs(n) <= AMOUNT_LIMIT) store.set(key, n);
+            else store.remove(key);
             update();
           },
         });
@@ -605,7 +668,7 @@ export default {
 
       const result = resultBlock();
       const problem = h('p', { class: 'error', dataset: { out: 'problem' }, hidden: true }, t('rangeError'));
-      const copyRow = h('div', { class: 'btn-row' }, copyButton(() => result.value.textContent));
+      const copyRow = h('div', { class: 'btn-row' }, copyButton(() => result.value.textContent, { label: t('copyDate') }));
       const isoCode = h('span', { class: 'mono ltr', dataset: { out: 'isoCode' }, style: { whiteSpace: 'nowrap' } });
       const facts = factList([
         ['iso', t('rowIso')],
@@ -615,18 +678,20 @@ export default {
       const clampHint = h('p', { class: 'note', dataset: { out: 'clamp' }, hidden: true });
       const orderNote = h('p', { class: 'note', hidden: true }, t('orderNote'));
       const businessNote = h('p', { class: 'note', hidden: true }, t('businessNote'));
+      const oldNote = oldCalendarNote();
 
       // '' counts as 0; anything that is not a whole number is an error.
+      // Returns { amounts } or, when a box needs fixing, { firstBad: its key }.
       function readAmounts() {
         const amounts = {};
-        let invalid = false;
+        let firstBad = null;
         for (const key of AMOUNTS) {
           const input = inputs[key];
           const empty = input.value.trim() === '';
           const n = empty ? 0 : readNumber(input);
           const bad = !Number.isFinite(n) || !Number.isInteger(n);
           if (bad) {
-            invalid = true;
+            firstBad = firstBad || key;
             input.setAttribute('aria-invalid', 'true');
             input.setAttribute('aria-describedby', amountError.id);
           } else {
@@ -635,8 +700,8 @@ export default {
             amounts[key] = (op === 'subtract' ? -n : n) + 0; // + 0 turns −0 into 0
           }
         }
-        amountError.hidden = !invalid;
-        return invalid ? null : amounts;
+        amountError.hidden = !firstBad;
+        return firstBad ? { firstBad } : { amounts };
       }
 
       function showNothing(label) {
@@ -647,17 +712,21 @@ export default {
         clampHint.hidden = true;
         orderNote.hidden = true;
         businessNote.hidden = true;
+        oldNote.hidden = true;
       }
 
       function update() {
         const date = base.read();
-        const amounts = readAmounts();
+        const { amounts, firstBad } = readAmounts();
         const onlyWorkdays = business.input.checked;
         weekendWrap.hidden = !onlyWorkdays;
         resetBtn.disabled = AMOUNTS.every((key) => inputs[key].value === '');
         problem.hidden = true;
         if (!date || !amounts) {
           showNothing(date ? t('resultDate') : t('addEmpty'));
+          // The answer has gone: say which box is the reason.
+          if (firstBad) announce('add', t(firstBad), t('wholeNumberError'));
+          else silence('add');
           return;
         }
         const r = addToDate(date, amounts, { businessDays: onlyWorkdays, weekend: WEEKENDS[weekendKey] });
@@ -677,6 +746,7 @@ export default {
         if (r.clamped) clampHint.textContent = t('clampHint', { day: fmt.number(r.wantedDay) });
         orderNote.hidden = !((amounts.years || amounts.months) && (amounts.weeks || amounts.days));
         businessNote.hidden = !(onlyWorkdays && amounts.days);
+        oldNote.hidden = !(isBeforeGregorian(date) || isBeforeGregorian(r.date));
         announce('add', result.label.textContent, result.value.textContent);
       }
 
@@ -686,6 +756,7 @@ export default {
         h(
           'div',
           { class: 'panel stack' },
+          viewHeading(t('modeAdd')),
           base.wrap,
           opChoice,
           h('div', { class: 'stack stack--tight' }, h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(6.5rem, 1fr))', gap: '0.75rem', alignItems: 'end' } }, amountFields), amountError),
@@ -693,7 +764,7 @@ export default {
           weekendWrap,
           h('div', { class: 'btn-row' }, resetBtn),
         ),
-        h('div', { class: 'panel stack' }, result.el, problem, copyRow, facts.el, h('div', { class: 'stack stack--tight' }, clampHint, businessNote, orderNote)),
+        h('div', { class: 'panel stack' }, result.el, problem, copyRow, facts.el, h('div', { class: 'stack stack--tight' }, clampHint, businessNote, orderNote, oldNote)),
       );
       return { el, update };
     })();
@@ -725,16 +796,18 @@ export default {
         ['span', t('rowSince')],
       ]);
       const spanRow = facts.cells.span.parentNode;
-      const note = h('p', { class: 'note' }, t('aboutNote'));
+      const oldNote = oldCalendarNote();
+      const notes = h('div', { class: 'stack stack--tight' }, h('p', { class: 'note' }, t('aboutNote')), oldNote);
 
       function update() {
         const date = picked.read();
         stats.hidden = !date;
         facts.el.hidden = !date;
-        note.hidden = !date;
+        notes.hidden = !date;
         if (!date) {
           result.label.textContent = t('aboutEmpty');
           result.value.textContent = DASH;
+          silence('about');
           return;
         }
         const info = describeDate(date, today);
@@ -745,7 +818,7 @@ export default {
         statCells.isoWeek.textContent = fmt.number(info.iso.week);
         statCells.daysLeft.textContent = fmt.number(info.daysLeft);
         statCells.leap.textContent = t(info.leap ? 'yes' : 'no');
-        facts.cells.relative.textContent = fmt.relative(info.fromToday, 'day', { numeric: 'auto' });
+        facts.cells.relative.textContent = relativeDays(info.fromToday);
         spanRow.hidden = info.fromToday === 0;
         facts.heads.span.textContent = t(info.fromToday > 0 ? 'rowUntil' : 'rowSince');
         facts.cells.span.textContent = duration([
@@ -753,14 +826,15 @@ export default {
           [info.span.months, 'month'],
           [info.span.days, 'day'],
         ]);
+        oldNote.hidden = !isBeforeGregorian(date);
         announce('about', result.label.textContent, result.value.textContent);
       }
 
       const el = h(
         'div',
         { class: 'tool-grid', dataset: { view: 'about' } },
-        h('div', { class: 'panel stack' }, picked.wrap),
-        h('div', { class: 'panel stack' }, result.el, stats, facts.el, note),
+        h('div', { class: 'panel stack' }, viewHeading(t('modeAbout')), picked.wrap),
+        h('div', { class: 'panel stack' }, result.el, stats, facts.el, notes),
       );
       return { el, update };
     })();
@@ -812,6 +886,7 @@ export default {
 
     return () => {
       clearInterval(timer);
+      clearTimeout(sayTimer);
       document.removeEventListener('visibilitychange', checkDay);
     };
   },
