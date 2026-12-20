@@ -53,6 +53,21 @@ entered in `ctx.store` so it survives that — except secrets and private text
 | `ctx.toast(msg)` | brief confirmation, announced to screen readers |
 | `ctx.copy(text)` | copy to clipboard and confirm |
 
+`ctx.fmt` never throws for options a browser is too old for: without unit
+formatting (before 2021) `fmt.number(5, { style: 'unit', unit: 'minute' })`
+gives `5 minute`, and `fmt.list` joins with commas. If a tool has better
+wording for that case, it calls `Intl` itself inside `try`/`catch`. Passing a
+value the browser cannot format (a `BigInt` on old Safari) still throws. A
+decimal *string* handed to `Intl.NumberFormat` is turned into a floating-point
+number on Safari before 15.4 and Chrome before 106, so digits past the 15th
+are lost there.
+
+**Old browsers and damaged storage.** `mount` must not throw on a browser from
+2020–21 (no `Object.hasOwn`, `.at()`, `findLast`, `structuredClone`,
+`Intl.Segmenter`, `Intl.ListFormat`), nor when anything it saved comes back as
+the wrong type or as nonsense. `tests/resilience.test.mjs` checks both for
+every tool.
+
 `h()` skips `null`/`false` children, but the browser's own `el.append(null)`
 writes the text "null" — pass possibly-empty children through `h()`.
 

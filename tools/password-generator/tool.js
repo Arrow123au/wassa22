@@ -662,7 +662,9 @@ export default {
       if (time.kind === 'instant') return t('instant');
       if (time.kind !== 'unit') return t(OVER_KEYS[time.kind]);
       try {
-        return fmt.number(time.value, { style: 'unit', unit: time.unit, unitDisplay: 'long' });
+        // Intl directly, not ctx.fmt: the shared formatter never throws for
+        // options a browser lacks, and here the tool has better wording.
+        return new Intl.NumberFormat(ctx.locale, { style: 'unit', unit: time.unit, unitDisplay: 'long' }).format(time.value);
       } catch {
         // A browser too old to format units (Safari before 14.1) gets the
         // figure all the same, worded so that no plural is needed.

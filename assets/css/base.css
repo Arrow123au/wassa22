@@ -114,6 +114,7 @@ html {
 
 body {
   margin: 0;
+  min-block-size: 100vh;
   min-block-size: 100dvh;
   display: flex;
   flex-direction: column;
@@ -230,15 +231,24 @@ main:focus-visible {
   margin-inline: auto;
   padding: 0.625rem 1rem;
   display: flex;
+  flex-wrap: wrap; /* with text enlarged on a phone, the controls move under the name */
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem;
+  gap: 0.5rem 0.75rem;
 }
 .site-header__controls {
   display: flex;
   align-items: center;
   gap: 0.5rem;
   min-inline-size: 0;
+  max-inline-size: 100%;
+}
+.site-header__controls .select {
+  flex: 0 1 auto;
+  min-inline-size: 0;
+}
+.site-header__controls .btn {
+  flex: none;
 }
 .site-header__controls .select {
   inline-size: auto;
@@ -317,6 +327,12 @@ main {
 :lang(ja) .home-intro__title {
   word-break: auto-phrase;
 }
+/* Korean is broken between words, never inside one. Set on the root so that
+   it is inherited and any element's own word-break still wins. */
+html:lang(ko) {
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
 .home-intro__text {
   margin-block-start: 0.75rem;
   color: var(--ink-soft);
@@ -376,6 +392,13 @@ main {
   grid-area: icon;
   color: var(--blue);
   padding-block-start: 0.125rem;
+}
+.tray__name,
+.tray__desc,
+.home-intro__title,
+.tool-page__title,
+.tool-page__desc {
+  overflow-wrap: anywhere;
 }
 .tray__name {
   grid-area: name;
@@ -728,6 +751,7 @@ input[type='range'] {
   color: var(--ink-soft);
   cursor: pointer;
   text-align: center;
+  flex: 1 1 auto; /* when the choices wrap on a phone, each row is filled */
 }
 .segmented__label:hover {
   color: var(--ink);

@@ -98,23 +98,66 @@ export const t = makeT(core);
 
 // Locale-aware formatters for the current language. Created on demand because
 // the language can change while the page is open.
+// Every formatter falls back to something plain rather than throw: browsers
+// from 2020-21 lack unit formatting and list formatting, and a tool that
+// throws while it is being built cannot be opened at all.
 export const fmt = {
   get locale() {
     return getLangInfo().locale;
   },
   number(value, options) {
-    return new Intl.NumberFormat(getLangInfo().locale, options).format(value);
+    const { locale } = getLangInfo();
+    let format;
+    try {
+      format = new Intl.NumberFormat(locale, options);
+    } catch {
+      // The options are too new for this browser (unit formatting before 2021,
+      // compact notation before 2020). Give the number in the plainest correct
+      // form, with the unit's English name so that it is still clear what it
+      // counts. A tool that wants its own wording uses Intl directly.
+      const { style, unit, unitDisplay, notation, compactDisplay, signDisplay, ...rest } = options || {};
+      let plain;
+      try {
+        plain = new Intl.NumberFormat(locale, rest).format(value);
+      } catch {
+        plain = String(value);
+      }
+      return style === 'unit' && unit ? `${plain} ${unit}` : plain;
+    }
+    // Errors from the value itself (a BigInt on a browser that cannot format
+    // one) still reach the caller, who knows what to show instead.
+    return format.format(value);
   },
   date(value, options) {
-    return new Intl.DateTimeFormat(getLangInfo().locale, options).format(value);
+    try {
+      return new Intl.DateTimeFormat(getLangInfo().locale, options).format(value);
+    } catch {
+      try {
+        return new Date(value).toLocaleString();
+      } catch {
+        return String(value);
+      }
+    }
   },
   list(items, options) {
-    return new Intl.ListFormat(getLangInfo().locale, options).format(items);
+    try {
+      return new Intl.ListFormat(getLangInfo().locale, options).format(items);
+    } catch {
+      return Array.from(items).join(', ');
+    }
   },
   plural(value, options) {
-    return new Intl.PluralRules(getLangInfo().locale, options).select(value);
+    try {
+      return new Intl.PluralRules(getLangInfo().locale, options).select(value);
+    } catch {
+      return 'other';
+    }
   },
   relative(value, unit, options) {
-    return new Intl.RelativeTimeFormat(getLangInfo().locale, options).format(value, unit);
+    try {
+      return new Intl.RelativeTimeFormat(getLangInfo().locale, options).format(value, unit);
+    } catch {
+      return `${fmt.number(value)} ${unit}`;
+    }
   },
 };
