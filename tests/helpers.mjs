@@ -33,6 +33,7 @@ export async function open({ lang = 'en', viewport = { width: 1280, height: 800 
   const context = await browser.newContext({ viewport, colorScheme, locale: 'en-US', ...contextOptions });
   const page = await context.newPage();
   const errors = [];
+  let stopped = false;
   page.on('console', (msg) => {
     if (msg.type() === 'error') errors.push(`console: ${msg.text()}`);
   });
@@ -50,9 +51,14 @@ export async function open({ lang = 'en', viewport = { width: 1280, height: 800 
     errors,
     url: server.url,
     goto,
+    /** Stops the local server while the browser stays open (to test offline use). */
+    async stopServer() {
+      if (!stopped) await server.close();
+      stopped = true;
+    },
     async close() {
       await browser.close();
-      await server.close();
+      if (!stopped) await server.close();
     },
   };
 }
