@@ -61,10 +61,12 @@ export async function serveBuilt() {
   };
 }
 
-// Only Chromium knows the clipboard permissions. Firefox lets a test page read
-// the clipboard with these preferences instead (no paste prompt).
+// Clipboard permissions differ by engine: Chromium knows both, WebKit only
+// clipboard-read (writing needs none), Firefox neither; there these
+// preferences let a test page read the clipboard without a paste prompt.
 const FIREFOX_CLIPBOARD = { 'dom.events.testing.asyncClipboard': true, 'dom.events.asyncClipboard.readText': true, 'dom.events.asyncClipboard.clipboardItem': true };
-const withoutClipboard = (list) => list.filter((name) => !name.startsWith('clipboard-'));
+const UNKNOWN_PERMISSIONS = { firefox: ['clipboard-read', 'clipboard-write'], webkit: ['clipboard-write'] };
+const knownPermissions = (engine, list) => list.filter((name) => !(UNKNOWN_PERMISSIONS[engine] || []).includes(name));
 
 /** `server`: a server from serveBuilt() to use instead of serving the repository; close() leaves it running. */
 export async function open({ lang = 'en', viewport = { width: 1280, height: 800 }, colorScheme = 'light', contextOptions = {}, server: given = null } = {}) {
@@ -75,12 +77,10 @@ export async function open({ lang = 'en', viewport = { width: 1280, height: 800 
   const server = given ? { url: given.url, close: () => given.stop() } : await startServer();
   const browser = await chromium.launch(engine === 'firefox' ? { firefoxUserPrefs: FIREFOX_CLIPBOARD } : {});
   const options = { viewport, colorScheme, locale: 'en-US', ...contextOptions };
-  if (engine !== 'chromium' && options.permissions) options.permissions = withoutClipboard(options.permissions);
+  if (options.permissions) options.permissions = knownPermissions(engine, options.permissions);
   const context = await browser.newContext(options);
-  if (engine !== 'chromium') {
-    const grant = context.grantPermissions.bind(context);
-    context.grantPermissions = (list, opts) => grant(withoutClipboard(list), opts);
-  }
+  const grant = context.grantPermissions.bind(context);
+  context.grantPermissions = (list, opts) => grant(knownPermissions(engine, list), opts);
   const page = await context.newPage();
   const errors = [];
   let stopped = false;
