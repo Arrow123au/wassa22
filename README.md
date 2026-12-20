@@ -30,11 +30,19 @@ Português, 한국어, العربية, हिन्दी
 ## 公開のしかた / Publishing
 
 このサイトはビルド不要の静的サイトです。GitHub Pages で無料公開できます。
+最初の 1 回だけ、リポジトリの設定が 2 つ必要です（この順番で）。
 
-1. このリポジトリの **Settings → Pages** を開く
-2. **Build and deployment → Source** で **GitHub Actions** を選ぶ
-3. `main` ブランチに変更が入るたびに、自動で
-   `https://<ユーザー名>.github.io/<リポジトリ名>/` に公開されます
+1. **Settings → General → Default branch** で、既定のブランチを `main` にする
+2. **Settings → Pages → Build and deployment → Source** で **GitHub Actions** を選ぶ
+3. **Actions → Deploy to GitHub Pages → Run workflow** を押す（初回のみ）
+
+以後は `main` ブランチに変更が入るたびに、自動で
+`https://<ユーザー名>.github.io/<リポジトリ名>/` に公開されます。
+
+**English:** one-time setup, in this order — make `main` the default branch
+(Settings → General), set Settings → Pages → Source to **GitHub Actions**, then
+run the "Deploy to GitHub Pages" workflow once from the Actions tab. After that,
+every change to `main` is published automatically.
 
 ほかの静的ホスティング（Cloudflare Pages、Netlify など）でも、リポジトリの中身を
 そのまま配信するだけで動きます。

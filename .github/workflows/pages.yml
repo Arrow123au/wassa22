@@ -1,5 +1,6 @@
 # Publishes the site to GitHub Pages whenever main changes.
-# One-time setup: Settings → Pages → Build and deployment → Source: "GitHub Actions".
+# One-time setup, in this order: make main the default branch (Settings → General),
+# then Settings → Pages → Build and deployment → Source: "GitHub Actions".
 name: Deploy to GitHub Pages
 
 on:
