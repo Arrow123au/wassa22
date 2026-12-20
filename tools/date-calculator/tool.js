@@ -8,7 +8,7 @@
 // time zone cannot move a result by a day. Only "today" looks at the visitor's
 // clock, and only to read their local calendar date.
 
-import { h, field, select, segmented, copyButton, numberInput, readNumber } from '../../assets/js/ui.js';
+import { h, field, select, segmented, copyButton, numberInput, readNumber, clear } from '../../assets/js/ui.js';
 
 export const MIN_YEAR = 1;
 export const MAX_YEAR = 9999;
@@ -326,7 +326,7 @@ export default {
     let sayTimer = 0;
     const say = (label, value) => {
       clearTimeout(sayTimer);
-      sayTimer = setTimeout(() => live.replaceChildren(h('span', null, label), ' ', h('span', null, value)), 800);
+      sayTimer = setTimeout(() => clear(live).append(h('span', null, label), ' ', h('span', null, value)), 800);
     };
     const announce = (view, label, value) => {
       if (!quiet && view === mode) say(label, value);

@@ -12,6 +12,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 /** Takes away what browsers from 2020-21 (and Firefox ESR 115) do not have. */
 function imitateOldBrowser() {
+  // Chrome before 86 and Safari before 14 (the shell supports them).
+  for (const proto of [Element.prototype, Document.prototype, DocumentFragment.prototype]) delete proto.replaceChildren;
   delete Object.hasOwn;
   for (const proto of [Array.prototype, String.prototype, Object.getPrototypeOf(Uint8Array.prototype)]) delete proto.at;
   for (const name of ['findLast', 'findLastIndex', 'toSorted', 'toReversed', 'toSpliced', 'with']) delete Array.prototype[name];

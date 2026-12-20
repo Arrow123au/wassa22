@@ -44,12 +44,30 @@ Português, 한국어, العربية, हिन्दी
 run the "Deploy to GitHub Pages" workflow once from the Actions tab. After that,
 every change to `main` is published automatically.
 
+ワークフロー（`.github/workflows/pages.yml`）は、サイトに必要なファイルだけを
+`_site/` にコピーし、検索エンジンとリンクのプレビュー用に `index.html` へ公開先の
+URL を書き込み、内容のハッシュを `sw.js` にバージョンとして書き込みます。
+オフライン用のファイル一覧と実際のファイルが一致しなければ、公開せずに失敗します。
+再訪問した人には、新しい版がまとめて保存されてから、次にページを移動したときに
+（タブが 1 つだけなら）切り替わります。古いファイルと新しいファイルが混ざることは
+ありません。
+
+**English:** the workflow copies only the files the site serves into `_site/`,
+writes the published address into `index.html` (for hreflang and link
+previews), and stamps a hash of the contents into `sw.js` as its version. It
+fails, publishing nothing, if the offline file list and the files disagree.
+A returning visitor's browser saves the new version whole in the background and
+switches to it the next time they move to another page (when the site is open
+in only one tab), so old and new files are never mixed.
+
 ほかの静的ホスティング（Cloudflare Pages、Netlify など）でも、リポジトリの中身を
-そのまま配信するだけで動きます。
+そのまま配信すれば動きます。その場合 `sw.js` は開発用（`dev`）のままで、毎回
+ネットワークを先に確認し、オフラインのときだけ保存したファイルを使います。
 
 ## 手元で動かす / Run locally
 
-Node.js 20 以上があれば、インストールするものはありません。
+Node.js 20 以上があれば、インストールするものはありません（テストの実行には
+Node.js 22 以上と Playwright が必要です）。
 
 ```bash
 node tests/serve.mjs
@@ -57,7 +75,7 @@ node tests/serve.mjs
 
 `http://localhost:4173` を開きます。
 
-テスト（Playwright が必要です）:
+テスト:
 
 ```bash
 npm test

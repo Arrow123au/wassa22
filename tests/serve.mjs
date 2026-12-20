@@ -19,12 +19,18 @@ const TYPES = {
   '.wasm': 'application/wasm',
 };
 
-export function startServer(port = 0) {
+/**
+ * `root` serves another folder (a built copy of the site); `missing` is a set
+ * of paths ('tools/timer/tool.js') to answer with a 404, as a bad deploy would.
+ */
+export function startServer(port = 0, { root = ROOT, missing = new Set() } = {}) {
+  const base = path.resolve(root);
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
-      let file = path.normalize(path.join(ROOT, decodeURIComponent(url.pathname)));
-      if (!file.startsWith(ROOT)) throw Object.assign(new Error('forbidden'), { code: 403 });
+      let file = path.normalize(path.join(base, decodeURIComponent(url.pathname)));
+      if (file !== base && !file.startsWith(base + path.sep)) throw Object.assign(new Error('forbidden'), { code: 403 });
+      if (missing.has(path.relative(base, file).split(path.sep).join('/'))) throw new Error('missing');
       if ((await stat(file)).isDirectory()) file = path.join(file, 'index.html');
       const body = await readFile(file);
       res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-store' });

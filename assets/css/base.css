@@ -13,7 +13,7 @@
   --ink: #101b3b;
   --ink-soft: #49557a;
   --line: #c6cee3;
-  --line-strong: #8f9bbd;
+  --line-strong: #7a86ad; /* 3:1 or more on surface, paper and sunken: input borders */
   --blue: #1d3fd0;
   --blue-deep: #142c96;
   --on-blue: #ffffff;
@@ -70,7 +70,7 @@
     --ink: #eaf0ff;
     --ink-soft: #a9b5d9;
     --line: #2a3970;
-    --line-strong: #5364a3;
+    --line-strong: #5869a8;
     --blue: #93a8ff;
     --blue-deep: #b9c7ff;
     --on-blue: #0b1330;
@@ -88,7 +88,7 @@
   --ink: #eaf0ff;
   --ink-soft: #a9b5d9;
   --line: #2a3970;
-  --line-strong: #5364a3;
+  --line-strong: #5869a8;
   --blue: #93a8ff;
   --blue-deep: #b9c7ff;
   --on-blue: #0b1330;
@@ -222,12 +222,15 @@ main:focus-visible {
 
 .site-header {
   position: sticky;
+  top: 0; /* for Safari before 14.1, which has no inset-* */
   inset-block-start: 0;
   z-index: 10;
   background: var(--paper);
 }
 .site-header__inner {
   max-inline-size: var(--page);
+  margin-left: auto; /* symmetric, so right-to-left is the same; for Safari before 14.1 */
+  margin-right: auto;
   margin-inline: auto;
   padding: 0.625rem 1rem;
   display: flex;
@@ -253,7 +256,7 @@ main:focus-visible {
 .site-header__controls .select {
   inline-size: auto;
   max-inline-size: 11rem;
-  min-block-size: 2.5rem;
+  min-block-size: var(--control-h);
 }
 
 .brand {
@@ -301,6 +304,8 @@ main {
   flex: 1;
   inline-size: 100%;
   max-inline-size: var(--page);
+  margin-left: auto;
+  margin-right: auto;
   margin-inline: auto;
   padding: 1.5rem 1rem 3rem;
 }
@@ -412,19 +417,29 @@ html:lang(ko) {
   font-size: var(--step--1);
   line-height: 1.5;
 }
-.tray__link:hover,
+/* Hover and focus are separate rules: a selector list that names
+   :focus-visible is dropped whole by browsers that do not know it (Safari
+   before 15.4, Chrome before 86, Firefox before 85), hover and all. */
+.tray__link:hover {
+  background: var(--blue);
+  color: var(--on-blue);
+}
 .tray__link:focus-visible {
   background: var(--blue);
   color: var(--on-blue);
 }
 .tray__link:hover .tray__icon,
-.tray__link:hover .tray__desc,
+.tray__link:hover .tray__desc {
+  color: var(--on-blue);
+}
 .tray__link:focus-visible .tray__icon,
 .tray__link:focus-visible .tray__desc {
   color: var(--on-blue);
 }
 .tray__link:focus-visible {
-  outline-offset: -3px;
+  /* On the blue cell the yellow ring would all but vanish in the dark theme. */
+  outline-color: var(--on-blue);
+  outline-offset: -4px;
   box-shadow: none;
   border-radius: 0;
 }
@@ -674,6 +689,12 @@ input[type='range'] {
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
+  /* With text enlarged on a phone, a label such as "Kopieren" can be wider
+     than the panel. In a .btn-row a button only shrinks when it is alone on
+     its line and still too wide; then its words wrap, as a last resort
+     inside a word, instead of the page scrolling sideways. */
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
 }
 .btn:hover {
   border-color: var(--ink);
@@ -730,6 +751,7 @@ input[type='range'] {
   background: var(--sunken);
   border: 1px solid var(--line);
   border-radius: var(--radius);
+  inline-size: -moz-fit-content; /* Firefox before 94 */
   inline-size: fit-content;
   max-inline-size: 100%;
 }
@@ -794,21 +816,34 @@ input[type='range'] {
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.01em;
   overflow-wrap: anywhere;
+  inline-size: -moz-fit-content;
   inline-size: fit-content;
   max-inline-size: 100%;
-  background-image: linear-gradient(var(--mark), var(--mark));
-  background-repeat: no-repeat;
-  background-size: 100% 0.32em;
-  background-position: 0 88%;
+  /* The marker: one stripe across the lower part of every line, so a figure
+     that has to wrap is marked on each of its lines, not only the last. The
+     tile is one line high (1.2em where the lh unit is not known). */
+  --result-mark: var(--mark);
+  background-image: linear-gradient(transparent 64.5%, var(--result-mark) 64.5%, var(--result-mark) 91.2%, transparent 91.2%);
+  background-repeat: repeat-y;
+  background-size: 100% 1.2em;
+  background-size: 100% 1lh;
+  background-position: 0 0;
   padding-inline: 0.1em;
   margin-inline: -0.1em;
 }
 :root[data-theme='dark'] .result__value {
-  background-image: linear-gradient(rgb(255 201 60 / 0.42), rgb(255 201 60 / 0.42));
+  --result-mark: rgb(255 201 60 / 0.42);
+}
+/* --ink-soft over the dimmed marker is under 3:1; a unit sitting on it is ink. */
+:root[data-theme='dark'] .result__value .result__unit {
+  color: var(--ink);
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) .result__value {
-    background-image: linear-gradient(rgb(255 201 60 / 0.42), rgb(255 201 60 / 0.42));
+    --result-mark: rgb(255 201 60 / 0.42);
+  }
+  :root:not([data-theme='light']) .result__value .result__unit {
+    color: var(--ink);
   }
 }
 .result__value--small {
@@ -925,14 +960,24 @@ input[type='range'] {
 
 .toast {
   position: fixed;
+  /* left/right/bottom first for Safari before 14.1, which ignores inset-*.
+     Both sides get the same value, so right-to-left needs nothing else. */
+  bottom: 1.25rem;
+  bottom: max(1.25rem, env(safe-area-inset-bottom));
+  left: 0;
+  right: 0;
+  margin-left: auto;
+  margin-right: auto;
   inset-block-end: max(1.25rem, env(safe-area-inset-bottom));
   inset-inline: 0;
   margin-inline: auto;
+  inline-size: -moz-fit-content;
   inline-size: fit-content;
   max-inline-size: calc(100% - 2rem);
   padding: 0.625rem 1rem;
   background: var(--ink);
   color: var(--paper);
+  border: 1px solid transparent; /* drawn in forced-colours mode */
   border-radius: var(--radius);
   font-weight: 600;
   text-align: center;
@@ -961,6 +1006,8 @@ input[type='range'] {
 }
 .site-footer__inner {
   max-inline-size: var(--page);
+  margin-left: auto;
+  margin-right: auto;
   margin-inline: auto;
   padding: 1.25rem 1rem calc(1.25rem + env(safe-area-inset-bottom));
   display: flex;
@@ -1005,6 +1052,24 @@ input[type='range'] {
 }
 
 @media print {
+  /* Paper is white whatever the theme: light ink on white would not show. */
+  :root,
+  :root:not([data-theme='light']),
+  :root[data-theme='dark'] {
+    color-scheme: light;
+    --paper: #ffffff;
+    --surface: #ffffff;
+    --sunken: #f2f4fa;
+    --ink: #101b3b;
+    --ink-soft: #49557a;
+    --line: #c6cee3;
+    --line-strong: #7a86ad;
+    --blue: #1d3fd0;
+    --blue-deep: #142c96;
+    --on-blue: #ffffff;
+    --danger: #b3261e;
+    --ok: #17703a;
+  }
   .site-header,
   .site-footer,
   .back-link,
@@ -1014,5 +1079,11 @@ input[type='range'] {
   }
   body {
     background: #fff;
+  }
+  /* The marker under the answer is part of the design; print it. */
+  .result__value {
+    --result-mark: var(--mark) !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
   }
 }

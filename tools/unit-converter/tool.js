@@ -7,7 +7,7 @@
 // once, at the very end. So 0.1 m is exactly 10 cm, 1 TiB is exactly
 // 8,796,093,022,208 bits, and there is no 0.30000000000000004 anywhere.
 
-import { h, field, select, copyButton, numberInput, parseLocaleNumber, icon, nextId } from '../../assets/js/ui.js';
+import { h, field, select, copyButton, numberInput, parseLocaleNumber, icon, nextId, clear } from '../../assets/js/ui.js';
 
 // ------------------------------------------------------- exact fractions ----
 
@@ -689,7 +689,7 @@ export default {
         );
         return row;
       });
-      list.replaceChildren(...rows.map((row) => row.el));
+      clear(list).append(...rows.map((row) => row.el));
     }
 
     function fillUnits(el, cat, value) {
@@ -707,7 +707,7 @@ export default {
           groups.get(unit.g).append(option);
         }
       }
-      el.replaceChildren(...top);
+      clear(el).append(...top);
       el.value = value;
     }
 
@@ -758,18 +758,18 @@ export default {
       // written when neither side of it has been rounded.
       const entered = x ? toDecimal(x, 10, ECHO_DIGITS) : null;
       const exactly = Boolean(answer && answer.exact && entered.exact);
-      if (entered) resultLabel.replaceChildren(quantity(entered, from), answer && !exactly ? ' ≈' : ' =');
-      else resultLabel.replaceChildren(t('enterValue'));
+      if (entered) clear(resultLabel).append(quantity(entered, from), answer && !exactly ? ' ≈' : ' =');
+      else clear(resultLabel).append(t('enterValue'));
 
       if (answer) {
         const symbol = symbolOf(to, answer);
         resultValue.dir = dirOf(symbol);
         // The unit stays readable when a long figure has stepped the type down.
-        resultValue.replaceChildren(figure(answer, { dataset: { role: 'result-number' } }), ' ', h('span', { class: 'result__unit', style: { fontSize: 'max(0.55em, 0.75rem)' } }, symbol));
+        clear(resultValue).append(figure(answer, { dataset: { role: 'result-number' } }), ' ', h('span', { class: 'result__unit', style: { fontSize: 'max(0.55em, 0.75rem)' } }, symbol));
         resultCopy = plain(answer);
       } else {
         resultValue.dir = 'ltr';
-        resultValue.replaceChildren(DASH);
+        clear(resultValue).append(DASH);
         resultCopy = '';
       }
       // No answer, no highlighter: the dash is a placeholder, not a result.
@@ -782,15 +782,15 @@ export default {
       const proportional = !cat.absolute && !from.inv && !to.inv;
       if (answer && proportional && !same(x, one)) {
         const rate = toDecimal(convertRational(cat.id, from.id, to.id, one).value);
-        rateEl.replaceChildren(quantity(toDecimal(one), from), rate.exact ? ' = ' : ' ≈ ', quantity(rate, to));
+        clear(rateEl).append(quantity(toDecimal(one), from), rate.exact ? ' = ' : ' ≈ ', quantity(rate, to));
         rateEl.hidden = false;
       } else {
-        rateEl.replaceChildren();
+        clear(rateEl);
         rateEl.hidden = true;
       }
 
       const notes = [...new Set([hint, from.note && t(`n_${from.note}`), to.note && t(`n_${to.note}`)].filter(Boolean))];
-      notesEl.replaceChildren(...notes.map((text) => h('p', { class: 'note' }, text)));
+      clear(notesEl).append(...notes.map((text) => h('p', { class: 'note' }, text)));
       notesEl.hidden = notes.length === 0;
 
       for (const row of rows) {
@@ -804,10 +804,10 @@ export default {
           }
         }
         if (dec) {
-          row.value.replaceChildren(quantity(dec, row.unit));
+          clear(row.value).append(quantity(dec, row.unit));
           row.copy = plain(dec);
         } else {
-          row.value.replaceChildren(DASH);
+          clear(row.value).append(DASH);
           row.copy = '';
         }
         row.button.disabled = !dec;

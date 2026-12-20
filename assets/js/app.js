@@ -3,7 +3,7 @@
 import { SITE_NAME, LANGS } from './config.js';
 import { t, fmt, getLang, getLangInfo, setLang, onLangChange, applyDocumentLang } from './i18n.js';
 import { tools, getTool } from './registry.js';
-import { h, clear, icon, select, toast, copyText, makeStore } from './ui.js';
+import { h, clear, icon, select, toast, copyText, makeStore, debounce } from './ui.js';
 
 const REPO_URL = 'https://github.com/Arrow123au/wassa22';
 const THEME_KEY = 'benri:theme';
@@ -44,20 +44,33 @@ function setTheme(theme) {
   syncThemeColor();
 }
 
+/** The browser's own bar takes the page colour of the theme in use. */
 function syncThemeColor() {
-  const meta = document.querySelector('meta[name="theme-color"]');
-  if (!meta) return;
   const paper = getComputedStyle(document.documentElement).getPropertyValue('--paper').trim();
-  if (paper) meta.setAttribute('content', paper);
+  if (!paper) return;
+  // index.html has one per system scheme; a theme picked here wins over both.
+  document.querySelectorAll('meta[name="theme-color"]').forEach((meta) => meta.setAttribute('content', paper));
 }
 
 // --------------------------------------------------------------- routing ----
 
+/**
+ * What the address names: '' for the home page, a tool id, null for an
+ * address that cannot be read (#/%E0%A4%A), or undefined for a plain in-page
+ * anchor (#app, the skip link's target), which is not a page of its own.
+ */
 function currentRoute() {
-  const raw = decodeURIComponent(location.hash.replace(/^#\/?/, '')).trim();
+  const hash = location.hash;
+  if (hash === '' || hash === '#') return '';
+  if (!hash.startsWith('#/')) return undefined;
+  let raw;
+  try {
+    raw = decodeURIComponent(hash.slice(2));
+  } catch {
+    return null;
+  }
   // Only the first segment names a tool; tools may use the rest themselves.
-  const id = raw.split(/[/?]/)[0];
-  return id;
+  return raw.trim().split(/[/?]/)[0].toLowerCase();
 }
 
 function toolHref(id) {
@@ -144,8 +157,23 @@ function renderFooter() {
 
 // ------------------------------------------------------------------ home ----
 
+/**
+ * Folds the differences people do not type: case, accents ("resume" finds
+ * "résumé"), full- and half-width forms, ß, Arabic short vowels and hamza
+ * seats, hiragana for katakana, the Hindi nukta and chandrabindu.
+ */
 function normalize(str) {
-  return String(str).toLocaleLowerCase(fmt.locale).normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
+  return String(str)
+    .toLocaleLowerCase(fmt.locale)
+    .normalize('NFKD') // also splits أ into ا + hamza and ザ into サ + mark
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/ß/g, 'ss')
+    .replace(/[\u064b-\u065f\u0670\u0640]/g, '') // harakat, hamza marks, dagger alef, tatweel
+    .replace(/\u0671/g, '\u0627')
+    .replace(/\u0649/g, '\u064a') // alef maqsura → ya
+    .replace(/[\u3041-\u3096]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 0x60)) // hiragana → katakana
+    .replace(/\u093c/g, '') // nukta: ज़ → ज
+    .replace(/\u0901/g, '\u0902'); // chandrabindu → anusvara
 }
 
 function toolSearchText(tool) {
@@ -162,13 +190,20 @@ function renderHome() {
   setMetaDescription(t('intro'));
 
   const tray = h('ul', { class: 'tray', id: 'tool-tray' });
-  const empty = h('p', { class: 'tray-empty', role: 'status', hidden: true });
+  const empty = h('p', { class: 'tray-empty', hidden: true });
+  // How many tools are left, said once typing pauses. A region that is in the
+  // page from the start is announced reliably; one that appears is not.
+  const heard = h('p', { class: 'visually-hidden', role: 'status', id: 'tool-search-status' });
+  const announce = debounce((text) => {
+    heard.textContent = text;
+  }, 600);
 
   const index = tools.map((tool) => ({ tool, text: toolSearchText(tool) }));
 
-  function draw(query) {
+  function draw(query, { say = false } = {}) {
     const q = normalize(query.trim());
     const matches = q ? index.filter((entry) => q.split(/\s+/).every((word) => entry.text.includes(word))) : index;
+    if (say) announce(matches.length ? t('resultsCount', { count: fmt.number(matches.length) }) : t('noResults', { query: query.trim() }));
     clear(tray);
     for (const { tool } of matches) {
       tray.append(
@@ -199,9 +234,11 @@ function renderHome() {
     spellcheck: 'false',
     enterkeyhint: 'search',
     'aria-controls': 'tool-tray',
-    oninput: (e) => draw(e.target.value),
+    oninput: (e) => draw(e.target.value, { say: true }),
     onkeydown: (e) => {
-      if (e.key === 'Enter') {
+      // Enter also confirms a Japanese, Chinese or Korean input method's
+      // conversion; that one must not open a tool.
+      if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
         const first = tray.querySelector('a');
         if (first && search.value.trim()) first.click();
       }
@@ -222,7 +259,7 @@ function renderHome() {
         search,
       ),
     ),
-    h('section', { 'aria-label': t('allTools') }, tray, empty),
+    h('section', { 'aria-label': t('allTools') }, tray, empty, heard),
   );
   draw('');
 }
@@ -318,6 +355,7 @@ async function renderTool(tool, token) {
 
 function renderNotFound() {
   document.title = SITE_NAME;
+  setMetaDescription(t('intro'));
   clear(app).append(
     h(
       'section',
@@ -342,11 +380,12 @@ function render({ moveFocus = false } = {}) {
     cleanupTool = null;
   }
 
-  const id = currentRoute();
+  const route = currentRoute();
+  const id = route === undefined ? '' : route; // a bare #app opens the home page
   const tool = id ? getTool(id) : null;
   document.body.dataset.view = tool ? 'tool' : 'home';
 
-  if (!id) renderHome();
+  if (id === '') renderHome();
   else if (tool) renderTool(tool, token);
   else renderNotFound();
 
@@ -356,28 +395,111 @@ function render({ moveFocus = false } = {}) {
   }
 }
 
+/** The skip link is in index.html; give it this language's words. */
+function renderSkipLink() {
+  const link = document.querySelector('.skip-link');
+  if (link) link.textContent = t('skipToContent');
+}
+
+// --------------------------------------------------------------- updates ----
+
+const FOCUS_AFTER_RELOAD = 'benri:focus-heading';
+let updateRequested = false;
+let lastUpdateCheck = Date.now();
+
+function registerServiceWorker() {
+  if (!('serviceWorker' in navigator)) return;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    // The new version this tab asked for has taken over: load every file
+    // from it, at the address the person was going to.
+    if (updateRequested) location.reload();
+  });
+  if (location.protocol !== 'https:') return;
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  });
+}
+
+/**
+ * Called when the person moves to another page, the moment when nothing is
+ * lost by reloading. If a new version of the site has been saved and waits,
+ * and this is the site's only tab, it takes over and the page reloads at the
+ * new address. Returns true when that is happening.
+ */
+async function updateBeforeNavigating() {
+  if (!('serviceWorker' in navigator) || !navigator.serviceWorker.controller) return false;
+  let reg;
+  try {
+    reg = await navigator.serviceWorker.getRegistration();
+  } catch {
+    return false;
+  }
+  if (!reg) return false;
+  // A tab left open for days still looks for new versions now and then.
+  if (Date.now() - lastUpdateCheck > 60 * 60 * 1000) {
+    lastUpdateCheck = Date.now();
+    reg.update().catch(() => {});
+  }
+  const waiting = reg.waiting;
+  if (!waiting) return false;
+  updateRequested = true;
+  const taking = await new Promise((resolve) => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = (event) => resolve(event.data === true);
+    setTimeout(() => resolve(false), 1000);
+    waiting.postMessage('activate-if-alone', [channel.port2]);
+  });
+  updateRequested = taking;
+  if (!taking) return false;
+  try {
+    sessionStorage.setItem(FOCUS_AFTER_RELOAD, '1');
+  } catch {
+    /* the heading just is not focused */
+  }
+  setTimeout(() => location.reload(), 3000); // if the hand-over never arrives
+  return true;
+}
+
 function start() {
   applyDocumentLang();
+  renderSkipLink();
   renderHeader();
   renderFooter();
-  render();
+  let focusHeading = false;
+  try {
+    focusHeading = sessionStorage.getItem(FOCUS_AFTER_RELOAD) === '1';
+    sessionStorage.removeItem(FOCUS_AFTER_RELOAD);
+  } catch {
+    /* storage blocked */
+  }
+  render({ moveFocus: focusHeading });
   syncThemeColor();
   wakeBackgroundTools();
 
-  window.addEventListener('hashchange', () => render({ moveFocus: true }));
+  window.addEventListener('hashchange', async () => {
+    if (currentRoute() === undefined) return; // an in-page anchor, not a page
+    if (await updateBeforeNavigating()) return;
+    render({ moveFocus: true });
+  });
+  // The skip link moves focus without changing the address: #app is not a
+  // page, and the back button should not have to step over it.
+  document.querySelector('.skip-link')?.addEventListener('click', (event) => {
+    event.preventDefault();
+    app.focus();
+  });
   onLangChange(() => {
+    renderSkipLink();
     renderHeader();
     renderFooter();
     render();
     document.getElementById('lang-select')?.focus();
   });
-  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', syncThemeColor);
+  const scheme = window.matchMedia('(prefers-color-scheme: dark)');
+  // Safari before 14 has only the older addListener.
+  if (scheme.addEventListener) scheme.addEventListener('change', syncThemeColor);
+  else if (scheme.addListener) scheme.addListener(syncThemeColor);
 
-  if ('serviceWorker' in navigator && location.protocol === 'https:') {
-    window.addEventListener('load', () => {
-      navigator.serviceWorker.register('./sw.js').catch(() => {});
-    });
-  }
+  registerServiceWorker();
 }
 
 start();

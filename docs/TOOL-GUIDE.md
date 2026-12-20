@@ -69,7 +69,47 @@ the wrong type or as nonsense. `tests/resilience.test.mjs` checks both for
 every tool.
 
 `h()` skips `null`/`false` children, but the browser's own `el.append(null)`
-writes the text "null" — pass possibly-empty children through `h()`.
+writes the text "null" — pass possibly-empty children through `h()`. It
+refuses to make markup that could run script: it throws for `script`, `base`,
+`object` and `embed` and for an `on…` prop that is not a function, and leaves
+out `javascript:` addresses. A `style` string is applied through
+`el.style.cssText`, which the Content-Security-Policy allows. Use `clear(el)`
+rather than `el.replaceChildren()`, which Chrome before 86 and Safari before 14
+do not have.
+
+**Exact numbers.** `parseLocaleNumber` gives a double. A tool that does exact
+decimal arithmetic calls `parseLocaleDecimal(text, ctx.locale)` instead: the
+same reading, digit for digit, as `{ text: '-1234.50', value: -1234.5 }` (plain
+ASCII, never `+`, `e-7` style exponent) or `null`. Do not write your own tidying
+of separators, digits and signs: it will drift from the shared one.
+
+**Signs in Arabic.** `Intl` writes an invisible direction mark before the sign
+of every signed number in Arabic, also with Latin digits (`ctx.locale` is
+`ar-u-nu-latn`): `fmt.number(-5)` is `"\u200e-5"`, `fmt.number(-5, { style:
+'unit', unit: 'kilometer' })` is `"\u200e-5 كم"`, and `signDisplay: 'always'`
+gives `"\u200e+5"`. So in Arabic `text.startsWith('-')`, `/^-?\d/`, splitting a
+figure from its unit at the first space, and string equality in tests all go
+wrong. Keep `Intl`'s string whole for display (never rebuild it as `'-' + n +
+' ' + unit`: in a right-to-left line the minus then lands on the wrong side),
+put a figure you show alone in an `ltr` element, read text back only through
+`parseLocaleNumber`/`parseLocaleDecimal` (they drop the marks), and in tests
+compare with `.replace(/[\u061c\u200e\u200f]/g, '')`.
+
+**Several tabs.** Every tab of the site shares one `localStorage`. A tool whose
+saved state another tab can change (a list of cities, a running timer) keeps
+what it last read or wrote, and before writing compares that with what is in
+storage now: if another tab changed it, take that change in (or merge) instead
+of writing over it with an older picture. Listen for the `storage` event to
+redraw, and remove the listener in the cleanup function.
+
+```js
+let seen = JSON.stringify(ctx.store.get('cities', []));
+function save(cities) {
+  if (JSON.stringify(ctx.store.get('cities', [])) !== seen) cities = merge(ctx.store.get('cities', []), cities);
+  ctx.store.set('cities', cities);
+  seen = JSON.stringify(cities);
+}
+```
 
 Export pure logic (conversion maths, parsers, generators) as **named exports**
 so tests can import and check them directly in Node. Keep DOM code inside
@@ -92,8 +132,17 @@ so tests can import and check them directly in Node. Keep DOM code inside
   never `parseFloat`: half the world types `1,5`.
 - **Right-to-left works.** Use the shared classes and CSS logical properties
   (`margin-inline-start`, `inset-inline-end`, `text-align: start`). Never
-  `left`/`right`. Things that are inherently left-to-right (numbers, codes,
-  URLs, hex colours, passwords) get class `ltr`.
+  `left`/`right` on their own. Things that are inherently left-to-right
+  (numbers, codes, URLs, hex colours, passwords) get class `ltr`.
+  Safari before 14.1 ignores `inset-*` and the `margin-inline` /
+  `padding-inline` shorthands; where that would misplace something (a bar
+  fixed to the bottom of the screen), write the physical property first and
+  the logical one after it. Equal on both sides mirrors by itself
+  (`left: 0; right: 0; inset-inline: 0;`); one-sided needs the right-to-left
+  case too (`left: 1rem; inset-inline-start: 1rem;` plus a separate rule
+  `[dir='rtl'] [data-tool='<id>'] .bar { left: auto; right: 1rem; }` — not
+  CSS nesting, which those browsers lack either). `.toast` in base.css is the
+  example of the first kind.
 - **Accessible.** Every control has a visible `<label>` (use `field()`), or an
   `aria-label` if it is icon-only. Everything works with the keyboard alone.
   Results that change as you type are in a region with `role="status"` or
@@ -101,7 +150,8 @@ so tests can import and check them directly in Node. Keep DOM code inside
   least 44 px. Errors say what is wrong and how to fix it, next to the field,
   with `aria-invalid` on the field. Colour is never the only signal.
 - **Phones first.** Nothing scrolls sideways at 320 px wide in any language
-  (German and Hindi strings are long — let things wrap). 
+  (German and Hindi strings are long — let things wrap), also with the text
+  size doubled (see *Text at 200 %* below).
 - **Instant.** Results update as the person types; no "Calculate" button unless
   the work is slow or random (e.g. "New password").
 - **Honest edge cases.** Empty input shows an empty/neutral result, not `NaN`,
@@ -144,6 +194,29 @@ Scope every selector under `[data-tool="<id>"]`, use only the colour tokens
 
 The page already shows the tool's name (`<h1>`) and description above `root`, so
 do not repeat them. Headings inside the tool start at `<h2>`.
+
+### Text at 200 %
+
+People with low vision double the text size; on a 320 px phone that leaves
+room for about eight big digits. Test with
+`document.documentElement.style.fontSize = '200%'` at 320 px in German,
+Korean and Hindi.
+
+- Buttons may wrap: `.btn` is never wider than its row and breaks its label as
+  a last resort. Do not put `white-space: nowrap` on a label or a button.
+- A row of controls uses `flex-wrap` and gives text children
+  `min-inline-size: 0`; grids use `minmax(min(100%, 10rem), 1fr)` so a column
+  never asks for more than the screen.
+- `.result__value` breaks a figure that is wider than its line (and the marker
+  follows every line). Where a figure should stay on one line (a time, a
+  colour code), fit it to its box instead: make the parent a size container
+  and cap the font with container units, the viewport-unit line first for
+  browsers without them —
+  `container-type: inline-size` on the parent, then
+  `font-size: min(13vw, 6rem); font-size: min(20cqi, 6rem); white-space: nowrap;`
+  (`tools/timer/tool.css`), or measure and shrink it in script
+  (`fitFigures()` in `tools/percentage-calculator/`). `nowrap` only ever goes
+  with one of these.
 
 ## strings.js
 
@@ -188,6 +261,12 @@ While there is something to carry on with, save `ctx.store.set('wake', true)`
 loads every tool whose store says `wake: true` and calls its `resume(ctx)`, so
 a reload on another tool's page does not silence it. `tools/timer/` is the
 example.
+
+A reload can also come from the site itself: when a new version of the site
+has been saved and this is its only open tab, moving to another page reloads
+it at that address so that every file comes from the new version together.
+Anything worth keeping must therefore be in `ctx.store` (or picked up again by
+`resume`), never only in memory.
 
 ## Tests
 

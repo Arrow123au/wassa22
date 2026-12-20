@@ -1,7 +1,10 @@
 {
+  "id": "./",
   "name": "Benri — Handy tools",
   "short_name": "Benri",
   "description": "Free everyday tools in 10 languages that run on your device.",
+  "lang": "en",
+  "dir": "ltr",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

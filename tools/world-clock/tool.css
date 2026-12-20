@@ -252,8 +252,13 @@
 /* The first column is the one the hours are counted in: keep it in view. */
 [data-tool='world-clock'] .wc-meet tr > :first-child {
   position: sticky;
+  left: 0; /* Safari before 14.1 has no inset-inline-start */
   inset-inline-start: 0;
   border-inline-end: 1px solid var(--line);
+}
+[dir='rtl'] [data-tool='world-clock'] .wc-meet tr > :first-child {
+  left: auto;
+  right: 0;
 }
 [data-tool='world-clock'] .wc-meet tbody th {
   font-size: inherit;

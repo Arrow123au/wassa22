@@ -5,7 +5,7 @@
 // functions, exported so the tests can check them in Node; the DOM code lives
 // in mount().
 
-import { h, segmented, copyButton, debounce, nextId, icon } from '../../assets/js/ui.js';
+import { h, segmented, copyButton, debounce, nextId, icon, clear } from '../../assets/js/ui.js';
 
 // ------------------------------------------------------ CSS named colors ----
 // The 148 names from CSS Color 4 (CSS named-color table).
@@ -1158,7 +1158,7 @@ export default {
         const pass = ratio >= check.limit;
         check.verdict.className = `cc-check__verdict ${pass ? 'ok' : 'error'}`;
         check.verdict.dataset.pass = String(pass);
-        check.verdict.replaceChildren(icon(pass ? ICON_CHECK : ICON_CROSS, { size: 18 }), h('span', null, t(pass ? 'pass' : 'fail')));
+        clear(check.verdict).append(icon(pass ? ICON_CHECK : ICON_CROSS, { size: 18 }), h('span', null, t(pass ? 'pass' : 'fail')));
       }
       alphaNote.hidden = to8(main.alpha * 255) === 255 && to8(second.alpha * 255) === 255;
 

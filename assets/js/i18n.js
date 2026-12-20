@@ -6,10 +6,43 @@ import core from '../../locales/core.js';
 const STORAGE_KEY = 'benri:lang';
 const byCode = new Map(LANGS.map((l) => [l.code, l]));
 
+// boot.js makes the same choice before the page is drawn, with the same
+// rules written in older JavaScript; tests/shell-i18n.test.mjs keeps them equal.
+
+/**
+ * The site language for a BCP 47 tag ("pt-BR" → pt, "es-419" → es), or null.
+ * `weak` marks a near miss: Traditional Chinese (zh-TW, zh-HK, zh-MO,
+ * zh-Hant) gets the Simplified Chinese pages and Hindi in Latin letters
+ * (hi-Latn) the Devanagari ones only when nothing else the person listed fits.
+ */
+export function matchLanguage(tag) {
+  const parts = String(tag || '')
+    .toLowerCase()
+    .replace(/_/g, '-')
+    .split('-');
+  const code = parts[0];
+  if (!byCode.has(code)) return null;
+  const weak =
+    (code === 'zh' && !parts.includes('hans') && (parts.includes('hant') || ['tw', 'hk', 'mo'].includes(parts[1]))) ||
+    (code === 'hi' && parts.includes('latn'));
+  return { code, weak };
+}
+
+/** The best site language for a list of preferences, best first. */
+export function pickLanguage(tags) {
+  let nearMiss = null;
+  for (const tag of tags) {
+    const match = matchLanguage(tag);
+    if (match && !match.weak) return match.code;
+    if (match && !nearMiss) nearMiss = match.code;
+  }
+  return nearMiss;
+}
+
 function fromQuery() {
   try {
     const q = new URLSearchParams(location.search).get('lang');
-    return q && byCode.has(q.toLowerCase()) ? q.toLowerCase() : null;
+    return q ? matchLanguage(q.trim())?.code || null : null;
   } catch {
     return null;
   }
@@ -25,12 +58,11 @@ function fromStorage() {
 }
 
 function fromBrowser() {
-  const prefs = navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || ''];
-  for (const tag of prefs) {
-    const base = String(tag).toLowerCase().split('-')[0];
-    if (byCode.has(base)) return base;
+  try {
+    return pickLanguage(navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || '']);
+  } catch {
+    return null;
   }
-  return null;
 }
 
 let current = fromQuery() || fromStorage() || fromBrowser() || DEFAULT_LANG;

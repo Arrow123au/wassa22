@@ -13,12 +13,15 @@
       name="description"
       content="Free, with no sign-up. Unit converter, world clock, QR codes, passwords and more, in 10 languages. Every tool runs on your device."
     />
-    <meta name="theme-color" content="#f2f4fa" />
+    <meta name="theme-color" content="#f2f4fa" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0b1330" media="(prefers-color-scheme: dark)" />
     <meta name="color-scheme" content="light dark" />
     <link rel="manifest" href="manifest.webmanifest" />
     <link rel="icon" href="assets/icons/icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="assets/icons/icon-180.png" />
 
+    <!-- Relative here so the page works from any folder; the deploy writes
+         the site's full address in, as search engines and link previews need. -->
     <link rel="alternate" hreflang="x-default" href="./" />
     <link rel="alternate" hreflang="en" href="./?lang=en" />
     <link rel="alternate" hreflang="ja" href="./?lang=ja" />
@@ -32,6 +35,9 @@
     <link rel="alternate" hreflang="hi" href="./?lang=hi" />
 
     <meta property="og:type" content="website" />
+    <meta property="og:url" content="./" />
+    <meta property="og:image" content="./assets/icons/icon-512.png" />
+    <meta property="og:site_name" content="Benri" />
     <meta property="og:title" content="Benri — Handy tools for everyday tasks" />
     <meta
       property="og:description"
@@ -52,6 +58,17 @@
             Every tool on this site runs in your browser, so JavaScript has to be turned on. Nothing you type is sent
             anywhere.
           </p>
+          <ul class="home-intro__text">
+            <li lang="ja">ツールはブラウザの中で動くため、JavaScript を有効にしてください。</li>
+            <li lang="zh-Hans">所有工具都在浏览器中运行，请启用 JavaScript。</li>
+            <li lang="es">Las herramientas funcionan en tu navegador: activa JavaScript.</li>
+            <li lang="fr">Les outils fonctionnent dans votre navigateur&#160;: activez JavaScript.</li>
+            <li lang="de">Die Werkzeuge laufen in deinem Browser, aktiviere dafür JavaScript.</li>
+            <li lang="pt">As ferramentas funcionam no seu navegador: ative o JavaScript.</li>
+            <li lang="ko">도구가 브라우저에서 실행되므로 JavaScript를 켜 주세요.</li>
+            <li lang="ar" dir="rtl">تعمل الأدوات داخل متصفحك، لذا فعِّل JavaScript.</li>
+            <li lang="hi">टूल आपके ब्राउज़र में चलते हैं, इसलिए JavaScript चालू करें।</li>
+          </ul>
         </section>
       </noscript>
     </main>

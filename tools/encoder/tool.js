@@ -5,7 +5,7 @@
 // The pure functions are exported and tested against published vectors
 // (RFC 4648, RFC 1321, FIPS 180) in tests/encoder.test.mjs.
 
-import { h, field, segmented, copyButton, icon, nextId } from '../../assets/js/ui.js';
+import { h, field, segmented, copyButton, icon, nextId, clear } from '../../assets/js/ui.js';
 
 /** A problem with the input. `code` is a key in strings.js, `detail` its values. */
 export class CodecError extends Error {
@@ -1154,7 +1154,7 @@ export default {
 
       const lines = notes.map((note) => say(note.key, note.vars));
       if (cut) lines.push(say('noteTruncated', { shown: visible.length, total: text.length }));
-      notesEl.replaceChildren(...lines.map((line) => h('p', { class: 'note' }, line)));
+      clear(notesEl).append(...lines.map((line) => h('p', { class: 'note' }, line)));
       notesEl.hidden = lines.length === 0;
 
       const source = input.value;

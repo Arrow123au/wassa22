@@ -9,7 +9,7 @@
 // Object.hasOwn, Array.prototype.at and the like, and Intl unit formatting has
 // a fallback.
 
-import { h, field, select, segmented, copyButton, numberInput, readNumber, debounce, icon, nextId } from '../../assets/js/ui.js';
+import { h, field, select, segmented, copyButton, numberInput, readNumber, debounce, icon, nextId, clear } from '../../assets/js/ui.js';
 
 // ------------------------------------------------------------ constants ----
 
@@ -444,7 +444,7 @@ function paintRun(el, text, tinted) {
 // are <wbr> elements, which add nothing to the text: selecting and copying by
 // hand still gives exactly the secret.
 function paint(el, text, tinted, rows) {
-  el.replaceChildren();
+  clear(el);
   if (!rows) {
     paintRun(el, text, tinted);
     return;
@@ -694,7 +694,7 @@ export default {
         paint(valueEl, current.text, tinted, plan.rows);
         wrapFor(valueEl, plan.rows ? '' : opts.mode);
       } else {
-        valueEl.replaceChildren();
+        clear(valueEl);
       }
       [...moreList.querySelectorAll('[data-secret="extra"]')].forEach((out, i) => {
         const secret = extras[i];
@@ -750,7 +750,7 @@ export default {
       pinNoteEl.hidden = opts.mode !== 'pin';
 
       moreList.hidden = extras.length === 0;
-      moreList.replaceChildren(
+      clear(moreList).append(
         ...extras.map((secret, i) => {
           const out = h('span', {
             class: 'output ltr',
@@ -916,7 +916,7 @@ export default {
             toggle(input);
             syncSymbols();
           },
-          h('span', { class: 'mono ltr', style: { color: 'var(--ink-soft)', whiteSpace: 'nowrap' } }, [...LOOKALIKES].join(' ')),
+          h('span', { class: 'mono ltr', style: { color: 'var(--ink-soft)', display: 'inline-block', maxInlineSize: '100%' } }, [...LOOKALIKES].join(' ')),
         ),
       ];
     }
@@ -963,7 +963,7 @@ export default {
     const optionsBody = h('div', { class: 'stack' });
     function renderOptions() {
       const build = { random: randomOptions, passphrase: passphraseOptions, pin: pinOptions }[opts.mode];
-      optionsBody.replaceChildren(...build());
+      clear(optionsBody).append(...build());
     }
 
     const modeControl = segmented(
@@ -1054,8 +1054,8 @@ export default {
       alive = false;
       current = null;
       extras = [];
-      valueEl.replaceChildren();
-      moreList.replaceChildren();
+      clear(valueEl);
+      clear(moreList);
     };
   },
 };
