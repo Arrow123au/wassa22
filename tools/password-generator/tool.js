@@ -4,6 +4,10 @@
 // which uses rejection sampling, so no value is more likely than another.
 // Nothing generated here is ever stored, logged or put in the URL; only the
 // options are remembered.
+//
+// Written for browsers a few years old as well (Safari 14, Chrome 88): no
+// Object.hasOwn, Array.prototype.at and the like, and Intl unit formatting has
+// a fallback.
 
 import { h, field, select, segmented, copyButton, numberInput, readNumber, debounce, icon, nextId } from '../../assets/js/ui.js';
 
@@ -191,10 +195,10 @@ export function passwordEntropy(options = {}) {
 // ------------------------------------------------------- passphrase, PIN ----
 
 /**
- * `words` random words from `list`, joined by `separator`. With `number`, one
- * random digit is attached to the end of one randomly chosen word.
+ * `words` random words from `list`, as an array. With `number`, one random
+ * digit is attached to the end of one randomly chosen word.
  */
-export function generatePassphrase({ words = LIMITS.words[2], separator = '-', capitalize = false, number = false } = {}, list, getRandomValues = secureRandomValues) {
+export function passphraseWords({ words = LIMITS.words[2], capitalize = false, number = false } = {}, list, getRandomValues = secureRandomValues) {
   if (!Array.isArray(list) || list.length < 2) throw new RangeError('A word list is required');
   if (!Number.isInteger(words) || words < 1) throw new RangeError('words must be a positive integer');
   const parts = Array.from({ length: words }, () => {
@@ -205,7 +209,13 @@ export function generatePassphrase({ words = LIMITS.words[2], separator = '-', c
     const at = randomInt(parts.length, getRandomValues);
     parts[at] += String(randomInt(10, getRandomValues));
   }
-  return parts.join(separator);
+  return parts;
+}
+
+/** The words of passphraseWords joined by `separator`. */
+export function generatePassphrase(options = {}, list, getRandomValues = secureRandomValues) {
+  const { separator = '-' } = options;
+  return passphraseWords(options, list, getRandomValues).join(separator);
 }
 
 /** log2(listSize) bits per word; the digit adds its value and its position. */
@@ -278,7 +288,8 @@ function clampInt(value, [min, max, fallback]) {
 /** Whatever was in storage, made safe to use. */
 export function sanitizeOptions(raw) {
   const o = { ...DEFAULT_OPTIONS };
-  if (!raw || typeof raw !== 'object') return o;
+  // A list is not a set of options (and its own `length` is not a password length).
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return o;
   if (MODES.includes(raw.mode)) o.mode = raw.mode;
   for (const key of ['length', 'words', 'pinLength']) o[key] = clampInt(raw[key], LIMITS[key]);
   for (const key of [...SET_KEYS, 'noLookalike', 'capitalize', 'number', 'more']) {
@@ -286,8 +297,59 @@ export function sanitizeOptions(raw) {
   }
   if (!SET_KEYS.some((key) => o[key])) for (const key of SET_KEYS) o[key] = true;
   if (typeof raw.customSymbols === 'string') o.customSymbols = raw.customSymbols.slice(0, 64);
-  if (Object.hasOwn(SEPARATORS, raw.separator)) o.separator = raw.separator;
+  // Own names only ("constructor" is not a separator), and without
+  // Object.hasOwn, which phones from before 2022 do not have.
+  if (typeof raw.separator === 'string' && Object.prototype.hasOwnProperty.call(SEPARATORS, raw.separator)) o.separator = raw.separator;
   return o;
+}
+
+// ---------------------------------------------------------------- layout ----
+
+/**
+ * Row lengths for `length` characters when a row holds `fits`: as few rows as
+ * will do, all the same length give or take one, so that a long password
+ * never ends in a line of one or two stray characters.
+ */
+export function evenRows(length, fits) {
+  if (!(fits >= 1) || length <= fits) return [length];
+  const rows = Math.ceil(length / fits);
+  const short = Math.floor(length / rows);
+  const longer = length - short * rows;
+  return Array.from({ length: rows }, (_, i) => short + (i < longer ? 1 : 0));
+}
+
+/**
+ * How to set a secret of `length` characters in a box `width` px wide, in a
+ * monospace face whose characters are `advance` em wide.
+ *
+ * Returns `{ size, rows }`: the font size in px, and the lengths of the
+ * pieces that must each stay on one line (every piece is sure to fit).
+ * `rows` is null when nothing can be promised (unknown or very narrow box),
+ * and the text is then left to wrap wherever it has to.
+ *
+ * - If it fits on one line at 1rem or more it gets one line, as large as the
+ *   box allows up to 2rem (2.25rem for 12 characters or fewer).
+ * - Otherwise a random password or PIN is cut into even rows and enlarged to
+ *   fill them (up to 1.5rem); a passphrase (`pieces` = the length of each
+ *   word with its separator) breaks only between words.
+ * - `fixed` sets the size (for the smaller list of extra secrets); only the
+ *   rows are worked out.
+ */
+export function layoutSecret(length, width, advance, { rem = 16, pieces = null, fixed = 0 } = {}) {
+  if (!(length > 0) || !(width > 0) || !(advance > 0)) return { size: 0, rows: null };
+  const room = width * 0.985; // a hair of slack for rounding
+  const rowsAt = (size) => {
+    const fits = Math.floor(room / (size * advance));
+    if (pieces) return Math.max(...pieces) <= fits ? pieces : null;
+    return fits >= 8 ? evenRows(length, fits) : null;
+  };
+  if (fixed) return { size: fixed, rows: rowsAt(fixed) };
+  const oneLine = room / (length * advance);
+  if (oneLine >= rem) return { size: Math.min((length <= 12 ? 2.25 : 2) * rem, oneLine), rows: [length] };
+  const base = (length > 64 ? 1 : 1.125) * rem;
+  const rows = rowsAt(base);
+  if (!rows || pieces) return { size: base, rows };
+  return { size: Math.min(1.5 * rem, Math.max(base, room / (rows[0] * advance))), rows };
 }
 
 // -------------------------------------------------------------- word list ----
@@ -316,6 +378,12 @@ export function loadWordlist() {
   return wordsPromise;
 }
 
+// What is on screen lives here, in this tab's memory, only so that a change
+// of language does not swap the password someone is in the middle of using
+// for another one. It is never written to storage, and it is dropped on
+// leaving the tool (and a second later in any case).
+let memory = null;
+
 // --------------------------------------------------------------------- UI ----
 
 const REFRESH_ICON = ['M4.500 9.500A8 8 0 0 1 19 8', 'M19.500 3.500V8H15', 'M19.500 14.500A8 8 0 0 1 5 16', 'M4.500 20.500V16H9'];
@@ -324,9 +392,12 @@ const LICENSE_URL = 'https://creativecommons.org/licenses/by/3.0/us/';
 const RATINGS = ['weak', 'fair', 'strong', 'veryStrong'];
 const RATING_COLOR = { weak: 'var(--danger)', fair: 'var(--blue)', strong: 'var(--ok)', veryStrong: 'var(--ok)' };
 const OVER_KEYS = { thousand: 'overThousand', million: 'overMillion', billion: 'overBillion', trillion: 'overTrillion' };
+const UNIT_KEYS = { second: 'unitSecond', minute: 'unitMinute', hour: 'unitHour', day: 'unitDay', month: 'unitMonth', year: 'unitYear' };
+const HERE = /^#\/?password-generator(?:[/?]|$)/;
 
-// Big enough to read across a desk, small enough that the default length
-// stays on one line of a 320 px phone.
+// The size used until the box has been measured (and in a browser where it
+// cannot be): big enough to read across a desk, small enough that the default
+// length stays on one line of a 320 px phone.
 function sizeFor(length) {
   if (length <= 12) return 'clamp(1.5rem, 7vw, 2.25rem)';
   if (length <= 20) return 'clamp(1.125rem, 5.2vw, 2rem)';
@@ -340,13 +411,12 @@ function kindOf(ch) {
   return /[A-Za-z ]/.test(ch) ? 'letter' : 'symbol';
 }
 
-// Writes the secret as text, tinting digits and symbols. The tint only helps;
-// the monospace face (with a slashed zero where the font has one) is what
-// tells 0 from O and 1 from l.
-function paint(el, text, tinted) {
-  el.replaceChildren();
+// Writes text, tinting digits and symbols. The tint only helps; the monospace
+// face (with a slashed zero where the font has one) is what tells 0 from O
+// and 1 from l.
+function paintRun(el, text, tinted) {
   if (!tinted) {
-    el.textContent = text;
+    el.append(text);
     return;
   }
   let run = '';
@@ -368,15 +438,53 @@ function paint(el, text, tinted) {
   flush();
 }
 
-// A long random password fills each line to the edge instead of breaking
-// raggedly after whichever hyphen or bracket happens to allow it. Passphrases
-// keep breaking between words.
+// Writes the secret. With `rows` (the lengths of the pieces that belong on a
+// line each: even rows of a long password, the words of a passphrase) every
+// piece is kept whole and lines break only between pieces. The break points
+// are <wbr> elements, which add nothing to the text: selecting and copying by
+// hand still gives exactly the secret.
+function paint(el, text, tinted, rows) {
+  el.replaceChildren();
+  if (!rows) {
+    paintRun(el, text, tinted);
+    return;
+  }
+  let at = 0;
+  rows.forEach((length, i) => {
+    const piece = h('span', { style: { whiteSpace: 'pre' } });
+    paintRun(piece, text.slice(at, at + length), tinted);
+    at += length;
+    el.append(piece);
+    if (i < rows.length - 1) el.append(h('wbr'));
+  });
+}
+
+// For a box that could not be measured. A long random password fills each
+// line to the edge instead of breaking raggedly after whichever hyphen or
+// bracket happens to allow it; passphrases break between words where they can.
 function wrapFor(el, mode) {
   el.style.lineBreak = mode === 'random' ? 'anywhere' : '';
   el.style.wordBreak = mode === 'random' ? 'break-all' : '';
 }
 
-// One translated sentence with real links where its {placeholders} are.
+// Width of the text area of a box, in px.
+function innerWidth(el) {
+  const style = getComputedStyle(el);
+  return el.clientWidth - (parseFloat(style.paddingInlineStart) || 0) - (parseFloat(style.paddingInlineEnd) || 0);
+}
+
+// Width of one character of the box's monospace face, per px of font size.
+function measureAdvance(host, weight) {
+  const probe = h('span', { style: { display: 'inline-block', whiteSpace: 'pre', fontSize: '100px', fontWeight: weight, letterSpacing: '0' } }, '0'.repeat(10));
+  const clip = h('span', { 'aria-hidden': 'true', style: { position: 'absolute', overflow: 'hidden', inlineSize: '0', blockSize: '0', visibility: 'hidden' } }, probe);
+  host.append(clip);
+  const advance = probe.getBoundingClientRect().width / 1000;
+  clip.remove();
+  return advance > 0 ? advance : 0;
+}
+
+// One translated sentence with real elements (links, a run of symbols) where
+// its {placeholders} are.
 function withLinks(text, links) {
   return text.split(/(\{\w+\})/).map((part) => {
     const name = /^\{(\w+)\}$/.exec(part)?.[1];
@@ -391,8 +499,13 @@ export default {
 
     let opts = sanitizeOptions(ctx.store.get('options', null));
     let alive = true;
-    let current = '';
-    let extras = [];
+    // A secret is { text, pieces }: what to show and copy, and for a
+    // passphrase the lengths of its words (each with its separator), so that
+    // lines can break between words.
+    const kept = memory && memory.key === JSON.stringify(opts) ? memory : null;
+    memory = null;
+    let current = kept ? kept.current : null;
+    let extras = kept ? kept.extras : [];
     let words = loadedWords;
     let wordsState = words ? 'ready' : 'idle'; // idle | loading | ready | error
     let failed = !hasSecureRandom();
@@ -406,24 +519,32 @@ export default {
     // ------------------------------------------------------ the answer ----
 
     const labelEl = h('span', { class: 'result__label', id: nextId('pw-label') });
+    // The yellow marker of a result is drawn under the box, not behind the
+    // text: tinted digits and symbols (an underscore above all) would not
+    // stand out against it, least of all in the dark theme.
     const valueEl = h('span', {
       class: 'result__value',
       dataset: { secret: 'main' },
       style: {
         display: 'inline',
-        boxDecorationBreak: 'clone',
-        webkitBoxDecorationBreak: 'clone',
+        backgroundImage: 'none',
+        padding: '0',
+        margin: '0',
         fontWeight: '700',
         letterSpacing: '0',
         lineHeight: '1.5',
         fontVariantNumeric: 'slashed-zero',
       },
     });
-    const outputEl = h('div', { class: 'output ltr', role: 'group', 'aria-labelledby': labelEl.id, translate: 'no' }, valueEl);
+    const outputEl = h(
+      'div',
+      { class: 'output ltr', role: 'group', 'aria-labelledby': labelEl.id, translate: 'no', style: { borderBlockEnd: '0.1875rem solid var(--mark)', overflowX: 'auto' } },
+      valueEl,
+    );
     const messageEl = h('p', { class: 'note', hidden: true });
     const retryBtn = h('button', { type: 'button', class: 'btn', hidden: true, onclick: () => regenerate() }, t('retry'));
 
-    const copyBtn = copyButton(() => current);
+    const copyBtn = copyButton(() => (current ? current.text : ''));
     copyBtn.className = 'btn btn--primary';
     const freshLabel = h('span');
     const freshBtn = h('button', { type: 'button', class: 'btn', onclick: () => regenerate({ say: true }) }, icon(REFRESH_ICON, { size: 18 }), freshLabel);
@@ -463,6 +584,18 @@ export default {
     const announce = debounce(() => {
       if (alive && current) statusEl.textContent = t('updated', { strength: t(rateStrength(entropyBits())) });
     }, 700);
+    // The same message twice in a row is still news to someone who cannot see
+    // the page, so the line is emptied first and filled a moment later.
+    let lastSetTimer;
+    const tell = (el, message) => {
+      el.textContent = '';
+      clearTimeout(lastSetTimer);
+      if (message) {
+        lastSetTimer = setTimeout(() => {
+          if (alive) el.textContent = message;
+        }, 50);
+      }
+    };
 
     function entropyBits() {
       if (opts.mode === 'random') return passwordEntropy(opts);
@@ -471,11 +604,14 @@ export default {
     }
 
     function make() {
-      if (opts.mode === 'random') return generatePassword(opts);
-      if (opts.mode === 'pin') return generatePin(opts.pinLength);
-      return generatePassphrase({ words: opts.words, separator: SEPARATORS[opts.separator], capitalize: opts.capitalize, number: opts.number }, words);
+      if (opts.mode === 'random') return { text: generatePassword(opts), pieces: null };
+      if (opts.mode === 'pin') return { text: generatePin(opts.pinLength), pieces: null };
+      const separator = SEPARATORS[opts.separator];
+      const parts = passphraseWords(opts, words).map((word, i, all) => (i < all.length - 1 ? word + separator : word));
+      return { text: parts.join(''), pieces: parts.map((part) => part.length) };
     }
 
+    let sayWhenLoaded = false;
     function fetchWords() {
       if (wordsState === 'loading') return;
       wordsState = 'loading';
@@ -483,7 +619,8 @@ export default {
         (list) => {
           words = list;
           wordsState = 'ready';
-          if (alive && opts.mode === 'passphrase') regenerate();
+          if (alive && opts.mode === 'passphrase') regenerate({ say: sayWhenLoaded });
+          sayWhenLoaded = false;
         },
         () => {
           wordsState = 'error';
@@ -500,8 +637,10 @@ export default {
         return;
       }
       if (opts.mode === 'passphrase' && !words) {
-        current = '';
+        current = null;
         extras = [];
+        // The first passphrase arrives with the word list; it is announced then.
+        if (say) sayWhenLoaded = true;
         fetchWords();
         render();
         return;
@@ -511,7 +650,7 @@ export default {
         extras = opts.more ? Array.from({ length: MORE_COUNT }, make) : [];
       } catch {
         failed = true;
-        current = '';
+        current = null;
         extras = [];
       }
       render();
@@ -525,8 +664,44 @@ export default {
       try {
         return fmt.number(time.value, { style: 'unit', unit: time.unit, unitDisplay: 'long' });
       } catch {
-        return '—'; // a browser too old for Intl units still shows the rating and the bits
+        // A browser too old to format units (Safari before 14.1) gets the
+        // figure all the same, worded so that no plural is needed.
+        return t(UNIT_KEYS[time.unit], { n: fmt.number(time.value) });
       }
+    }
+
+    // ---------------------------------------------------- fitting the box ----
+
+    const rootPx = () => parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+    const advances = {};
+    const advanceOf = (host, weight) => {
+      if (!advances[weight]) advances[weight] = measureAdvance(host, weight);
+      return advances[weight];
+    };
+    let laidOutAt = -1;
+
+    // Sets the secrets to the width there really is: on one line when that is
+    // possible, otherwise in even rows (or word by word), never spilling over.
+    function layout() {
+      const tinted = opts.mode !== 'pin'; // PINs are all digits, so tinting them would say nothing
+      laidOutAt = outputEl.clientWidth;
+      if (current) {
+        const width = innerWidth(outputEl);
+        const plan = layoutSecret(current.text.length, width, width > 0 ? advanceOf(outputEl, '700') : 0, { rem: rootPx(), pieces: current.pieces });
+        valueEl.style.fontSize = plan.rows ? `${Math.floor(plan.size * 100) / 100}px` : sizeFor(current.text.length);
+        paint(valueEl, current.text, tinted, plan.rows);
+        wrapFor(valueEl, plan.rows ? '' : opts.mode);
+      } else {
+        valueEl.replaceChildren();
+      }
+      [...moreList.querySelectorAll('[data-secret="extra"]')].forEach((out, i) => {
+        const secret = extras[i];
+        if (!secret) return;
+        const width = innerWidth(out);
+        const plan = layoutSecret(secret.text.length, width, width > 0 ? advanceOf(out, '400') : 0, { pieces: secret.pieces, fixed: parseFloat(getComputedStyle(out).fontSize) || 0 });
+        paint(out, secret.text, tinted, plan.rows);
+        wrapFor(out, plan.rows ? '' : opts.mode);
+      });
     }
 
     function render() {
@@ -536,7 +711,7 @@ export default {
       freshLabel.textContent = t(text.fresh);
       freshBtn.setAttribute('aria-label', t(text.freshAria));
 
-      const ready = current !== '';
+      const ready = Boolean(current);
       const loadError = !failed && opts.mode === 'passphrase' && wordsState === 'error';
       outputEl.hidden = !ready;
       copyBtn.disabled = !ready;
@@ -549,11 +724,6 @@ export default {
         else messageEl.removeAttribute('role');
         messageEl.textContent = failed ? t('noCrypto') : loadError ? t('wordsError') : t('loadingWords');
       }
-
-      // PINs are all digits, so tinting them would say nothing.
-      paint(valueEl, current, opts.mode !== 'pin');
-      valueEl.style.fontSize = sizeFor(current.length);
-      wrapFor(valueEl, opts.mode);
 
       if (ready) {
         const bits = entropyBits();
@@ -580,12 +750,16 @@ export default {
       moreList.hidden = extras.length === 0;
       moreList.replaceChildren(
         ...extras.map((secret, i) => {
-          const out = h('span', { class: 'output ltr', translate: 'no', dataset: { secret: 'extra' }, style: { flex: '1 1 0', inlineSize: 'auto', minInlineSize: '0', paddingInline: '0.5rem' } });
-          paint(out, secret, opts.mode !== 'pin');
-          wrapFor(out, opts.mode);
-          return h('li', { class: 'row row--center', style: { flexWrap: 'nowrap', gap: '0.25rem' } }, out, copyButton(() => secret, { label: t('copyNth', { n: fmt.number(i + 1) }), compact: true }));
+          const out = h('span', {
+            class: 'output ltr',
+            translate: 'no',
+            dataset: { secret: 'extra' },
+            style: { flex: '1 1 0', inlineSize: 'auto', minInlineSize: '0', paddingInline: '0.5rem', fontVariantNumeric: 'slashed-zero', overflowX: 'auto' },
+          });
+          return h('li', { class: 'row row--center', style: { flexWrap: 'nowrap', gap: '0.25rem' } }, out, copyButton(() => secret.text, { label: t('copyNth', { n: fmt.number(i + 1) }), compact: true }));
         }),
       );
+      layout();
     }
 
     // --------------------------------------------------------- options ----
@@ -689,7 +863,12 @@ export default {
         dataset: { option: 'customSymbols' },
       });
       const symbolsField = field(t('symbolsLabel'), symbolsInput, { hint: t('symbolsHint') });
-      symbolsField.append(symbolsError);
+      // What will really be used, spelled out: anything typed that is not a
+      // plain keyboard symbol (€, §, an emoji) is left out, full-width forms
+      // count as their ordinary selves, and look-alikes go when asked.
+      const symbolsUsed = h('span', { class: 'mono ltr', dataset: { used: 'symbols' }, style: { overflowWrap: 'anywhere' } });
+      const usedLine = h('p', { class: 'field__hint', id: nextId('pw-used') }, withLinks(t('symbolsUsed'), { symbols: symbolsUsed }));
+      symbolsField.append(symbolsError, usedLine);
       const hintId = symbolsInput.getAttribute('aria-describedby');
 
       const syncSymbols = () => {
@@ -698,7 +877,8 @@ export default {
         symbolsError.hidden = !bad;
         if (bad) symbolsInput.setAttribute('aria-invalid', 'true');
         else symbolsInput.removeAttribute('aria-invalid');
-        symbolsInput.setAttribute('aria-describedby', bad ? `${hintId} ${symbolsError.id}` : hintId);
+        symbolsInput.setAttribute('aria-describedby', bad ? `${hintId} ${symbolsError.id} ${usedLine.id}` : `${hintId} ${usedLine.id}`);
+        symbolsUsed.textContent = characterSets({ lower: false, upper: false, digits: false, symbols: true, noLookalike: opts.noLookalike, customSymbols: opts.customSymbols })[0].join('');
       };
       symbolsInput.addEventListener('input', () => {
         opts.customSymbols = symbolsInput.value;
@@ -712,10 +892,10 @@ export default {
         if (!input.checked && !SET_KEYS.some((k) => k !== key && opts[k])) {
           // The last one stays on, and the person is told why.
           input.checked = true;
-          lastSet.textContent = t('lastSet');
+          tell(lastSet, t('lastSet'));
           return;
         }
-        lastSet.textContent = '';
+        tell(lastSet, '');
         toggle(input);
         syncSymbols();
       };
@@ -758,7 +938,9 @@ export default {
           },
         },
       );
-      const link = (href, text) => h('a', { href, target: '_blank', rel: 'noopener noreferrer', lang: 'en' }, text);
+      // Ordinary links, like every other link on the site: no new tab that
+      // nobody was told about. The address of this page is not passed on.
+      const link = (href, text) => h('a', { href, rel: 'noopener noreferrer', lang: 'en' }, text);
       return [
         lengthControl(t('wordCount'), 'words'),
         field(t('separator'), separator),
@@ -799,6 +981,11 @@ export default {
         },
       },
     );
+    // On a phone the three names do not always fit side by side. When the
+    // switch has to wrap, let the choices share each row in full instead of
+    // leaving one small button alone on the second row. Where they do fit,
+    // the switch is only as wide as its words and this changes nothing.
+    for (const label of modeControl.querySelectorAll('.segmented__label')) label.style.flex = '1 1 auto';
 
     root.append(
       h(
@@ -826,13 +1013,44 @@ export default {
       ),
     );
 
+    // Korean breaks lines between words, not inside them.
+    if (ctx.lang === 'ko') root.firstElementChild.style.wordBreak = 'keep-all';
+
     renderOptions();
-    regenerate();
+    if (current && !failed) render();
+    else regenerate();
+
+    // The column the secret sits in changes width with the window (and
+    // between one and two columns), so the fit is redone when it does.
+    const refit = () => {
+      if (alive && outputEl.clientWidth !== laidOutAt) layout();
+    };
+    const watcher = typeof ResizeObserver === 'function' ? new ResizeObserver(refit) : null;
+    if (watcher) watcher.observe(outputEl);
+    else window.addEventListener('resize', refit);
 
     return () => {
-      // Leave nothing behind: not in memory, not on the page.
+      if (watcher) watcher.disconnect();
+      else window.removeEventListener('resize', refit);
+      clearTimeout(lastSetTimer);
+      // A change of language mounts the tool again at the same address, and
+      // the secrets on screen are handed over to it. Anything else means the
+      // person has left: nothing is kept, in memory or on the page.
+      let here = '';
+      try {
+        here = decodeURIComponent(location.hash);
+      } catch {
+        /* a malformed address is not this tool */
+      }
+      const handover = alive && current && HERE.test(here) ? { key: JSON.stringify(opts), current, extras } : null;
+      memory = handover;
+      if (handover) {
+        setTimeout(() => {
+          if (memory === handover) memory = null;
+        }, 1000);
+      }
       alive = false;
-      current = '';
+      current = null;
       extras = [];
       valueEl.replaceChildren();
       moreList.replaceChildren();

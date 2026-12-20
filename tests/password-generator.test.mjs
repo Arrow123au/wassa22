@@ -21,6 +21,7 @@ import {
   generatePassword,
   passwordEntropy,
   generatePassphrase,
+  passphraseWords,
   passphraseEntropy,
   generatePin,
   pinEntropy,
@@ -28,6 +29,8 @@ import {
   crackSeconds,
   crackTime,
   sanitizeOptions,
+  evenRows,
+  layoutSecret,
   loadWordlist,
 } from '../tools/password-generator/tool.js';
 import WORDS from '../tools/password-generator/wordlist.js';
@@ -346,6 +349,99 @@ test('generatePin: digits only, right length, every digit as likely', () => {
   assert.throws(() => generatePin(0), RangeError);
 });
 
+test('passphraseWords gives the words one by one, and generatePassphrase is those words joined', () => {
+  const list = ['alpha', 'bravo', 'charlie', 'delta'];
+  assert.deepEqual(passphraseWords({ words: 3 }, list, fake([0, 3, 1])), ['alpha', 'delta', 'bravo']);
+  assert.deepEqual(passphraseWords({ words: 2, capitalize: true, number: true }, list, fake([2, 1, 0, 9])), ['Charlie9', 'Bravo']);
+  // The separator has no say in which words are drawn.
+  assert.deepEqual(passphraseWords({ words: 2, separator: '.' }, list, fake([3, 3])), ['delta', 'delta']);
+  assert.equal(generatePassphrase({ words: 2, separator: '.' }, list, fake([3, 3])), 'delta.delta');
+  assert.throws(() => passphraseWords({ words: 2 }, ['only']), RangeError);
+  assert.throws(() => passphraseWords({ words: 1.5 }, list), RangeError);
+});
+
+test('no position in a password is favoured: each one matches the exact odds, set by set and character by character', () => {
+  // Six characters from the default sets. Requiring one of each set changes
+  // the odds from the plain "set size / pool" (a digit turns up in a given
+  // place 20.4 % of the time, not 11.8 %), and it must change them equally
+  // at every position. The exact figure, by inclusion–exclusion: with a
+  // character of set S in one place, the other five places must hold the
+  // other three sets.
+  const options = { length: 6 };
+  const sets = characterSets(options);
+  const sizes = sets.map((set) => set.length);
+  const pool = sizes.reduce((a, b) => a + b, 0);
+  const covering = (places, required) => {
+    let total = 0;
+    for (let mask = 0; mask < 1 << required.length; mask += 1) {
+      let missing = 0;
+      let bits = 0;
+      required.forEach((size, i) => {
+        if (mask & (1 << i)) {
+          missing += size;
+          bits += 1;
+        }
+      });
+      total += (bits % 2 ? -1 : 1) * (pool - missing) ** places;
+    }
+    return total;
+  };
+  const every = covering(6, sizes);
+  const odds = sizes.map((size, i) => (size * covering(5, sizes.filter((_, j) => j !== i))) / every);
+  near(odds.reduce((a, b) => a + b, 0), 1, 1e-12);
+  near(odds[2], 0.20401, 1e-5);
+  near(passwordEntropy(options), Math.log2(every), 1e-9);
+
+  const setOf = new Map();
+  sets.forEach((set, i) => set.forEach((ch) => setOf.set(ch, i)));
+  const rounds = 90000;
+  const counts = Array.from({ length: 6 }, () => new Map());
+  for (let r = 0; r < rounds; r += 1) {
+    const pw = generatePassword(options);
+    for (let at = 0; at < 6; at += 1) counts[at].set(pw[at], (counts[at].get(pw[at]) || 0) + 1);
+  }
+  counts.forEach((seen, at) => {
+    const perSet = sizes.map(() => 0);
+    for (const [ch, n] of seen) perSet[setOf.get(ch)] += n;
+    const chi = perSet.reduce((sum, n, i) => sum + (n - rounds * odds[i]) ** 2 / (rounds * odds[i]), 0);
+    assert.ok(chi < chiLimit(3), `position ${at + 1}: sets ${perSet} against ${odds.map((p) => Math.round(p * rounds))}`);
+    sets.forEach((set, i) => {
+      const within = set.map((ch) => seen.get(ch) || 0);
+      assert.ok(chiSquare(within, perSet[i] / set.length) < chiLimit(set.length - 1), `position ${at + 1}, set ${i + 1}: ${within}`);
+    });
+  });
+});
+
+test('no position in a PIN is favoured, and the extra digit of a passphrase lands on any word with any value', () => {
+  const rounds = 30000;
+  const pin = Array.from({ length: 12 }, () => new Array(10).fill(0));
+  for (let r = 0; r < rounds; r += 1) [...generatePin(12)].forEach((d, at) => (pin[at][Number(d)] += 1));
+  pin.forEach((digits, at) => assert.ok(chiSquare(digits, rounds / 10) < chiLimit(9), `PIN position ${at + 1}: ${digits}`));
+
+  const place = new Array(4).fill(0);
+  const value = new Array(10).fill(0);
+  const capital = new Array(26).fill(0);
+  for (let r = 0; r < rounds; r += 1) {
+    const words = passphraseWords({ words: 4, number: true, capitalize: true }, WORDS);
+    const at = words.findIndex((w) => /[0-9]$/.test(w));
+    assert.equal(words.filter((w) => /[0-9]/.test(w)).length, 1);
+    place[at] += 1;
+    value[Number(words[at].slice(-1))] += 1;
+    for (const w of words) {
+      assert.match(w, /^[A-Z][a-z-]+[0-9]?$/);
+      assert.ok(WORDS.includes(w.replace(/[0-9]$/, '').toLowerCase()));
+    }
+    capital[words[0].charCodeAt(0) - 65] += 1;
+  }
+  assert.ok(chiSquare(place, rounds / 4) < chiLimit(3), `word given the digit: ${place}`);
+  assert.ok(chiSquare(value, rounds / 10) < chiLimit(9), `digit: ${value}`);
+  // First letters follow the list itself (many more words start with s than with y).
+  const starts = new Array(26).fill(0);
+  for (const w of WORDS) starts[w.charCodeAt(0) - 97] += 1;
+  const chi = capital.reduce((sum, n, i) => (starts[i] ? sum + (n - (rounds * starts[i]) / 7776) ** 2 / ((rounds * starts[i]) / 7776) : sum), 0);
+  assert.ok(chi < chiLimit(starts.filter(Boolean).length - 1));
+});
+
 // -------------------------------------------------------------- strength ----
 
 test('strength rating and crack time follow from the entropy', () => {
@@ -416,11 +512,124 @@ test('sanitizeOptions makes anything from storage safe', () => {
   assert.deepEqual([some.lower, some.upper, some.digits, some.symbols, some.mode, some.length], [false, false, true, false, 'pin', 20]);
 });
 
+test('sanitizeOptions: lists, inherited names and wrong types are not options', () => {
+  // A list has a `length` of its own; it must not become the password length.
+  assert.deepEqual(sanitizeOptions([]), { ...DEFAULT_OPTIONS });
+  assert.deepEqual(sanitizeOptions([1, 2, 3]), { ...DEFAULT_OPTIONS });
+  // Names every object inherits are not separators ("-" must not become
+  // "function Object() { [native code] }").
+  for (const separator of ['constructor', 'toString', '__proto__', 'hasOwnProperty', 'valueOf', ['hyphen'], { toString: () => 'dot' }, 7, null, true]) {
+    assert.equal(sanitizeOptions({ separator }).separator, 'hyphen', String(separator));
+  }
+  for (const separator of ['hyphen', 'space', 'dot', 'underscore', 'none']) assert.equal(sanitizeOptions({ separator }).separator, separator);
+  assert.deepEqual(sanitizeOptions({ mode: ['pin'], length: '32', words: null, pinLength: [8], customSymbols: ['#'], more: 1, capitalize: 'true', number: {} }), { ...DEFAULT_OPTIONS });
+  assert.equal(sanitizeOptions({ length: 1e308 }).length, 128);
+  assert.equal(sanitizeOptions({ length: -1e308 }).length, 4);
+  // Half a surrogate pair left by cutting a long string does no harm.
+  const cut = sanitizeOptions({ customSymbols: '#'.repeat(63) + '😀' }).customSymbols;
+  assert.equal(cut.length, 64);
+  assert.equal(cleanSymbols(cut), '#');
+});
+
+test('saved options are read without Object.hasOwn (phones from before 2022 lack it)', async () => {
+  const original = Object.hasOwn;
+  delete Object.hasOwn;
+  try {
+    assert.equal(typeof Object.hasOwn, 'undefined');
+    assert.equal(sanitizeOptions({ mode: 'passphrase', separator: 'dot', words: 7 }).separator, 'dot');
+    assert.equal(sanitizeOptions({ separator: 'constructor' }).separator, 'hyphen');
+  } finally {
+    Object.hasOwn = original;
+  }
+  // Nor anything else newer than Safari 14 / Chrome 88 in the code itself.
+  const source = (await readFile(new URL('../tools/password-generator/tool.js', import.meta.url), 'utf8')).replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');
+  assert.doesNotMatch(source, /Object\.hasOwn\b|\.at\(|\.findLast|\.toSorted|\.toReversed|\.toSpliced|\.with\(|structuredClone|\.replaceAll\(|\?\?=|\|\|=|&&=|Object\.groupBy|Array\.fromAsync|\.flatMap\(/);
+});
+
+// ---------------------------------------------------------------- layout ----
+
+test('evenRows: as few rows as will do, none of them a stray character', () => {
+  assert.deepEqual(evenRows(20, 20), [20]);
+  assert.deepEqual(evenRows(21, 20), [11, 10]); // not 20 + 1
+  assert.deepEqual(evenRows(32, 31), [16, 16]); // not 31 + 1
+  assert.deepEqual(evenRows(64, 21), [16, 16, 16, 16]); // not 21 + 21 + 21 + 1
+  assert.deepEqual(evenRows(128, 23), [22, 22, 21, 21, 21, 21]);
+  assert.deepEqual(evenRows(5, 0), [5]);
+  for (let length = 1; length <= 128; length += 1) {
+    for (let fits = 1; fits <= 60; fits += 1) {
+      const rows = evenRows(length, fits);
+      assert.equal(rows.reduce((a, b) => a + b, 0), length);
+      assert.equal(rows.length, Math.ceil(length / fits), 'no more rows than needed');
+      assert.ok(Math.max(...rows) <= fits && Math.max(...rows) - Math.min(...rows) <= 1, `${length} in rows of ${fits}: ${rows}`);
+    }
+  }
+});
+
+test('layoutSecret: one line when it fits, otherwise even rows or whole words, always within the box', () => {
+  // Characters 0.6 em wide (a typical monospace face), 16 px to the rem.
+  // 20 characters in 300 px: 300 * 0.985 / (20 * 0.6) = 24.6 px, on one line.
+  let plan = layoutSecret(20, 300, 0.6);
+  assert.deepEqual(plan.rows, [20]);
+  near(plan.size, 24.625, 1e-9);
+  // Plenty of room: capped at 2rem, or 2.25rem for something as short as a PIN.
+  assert.deepEqual(layoutSecret(20, 1000, 0.6), { size: 32, rows: [20] });
+  assert.deepEqual(layoutSecret(12, 1000, 0.6), { size: 36, rows: [12] });
+  assert.deepEqual(layoutSecret(13, 1000, 0.6), { size: 32, rows: [13] });
+  // 23 characters in 228 px (a 320 px phone) still fit at 16.3 px; 24 do not
+  // (15.6 px is under 1rem) and become two rows of 12, enlarged to 1.5rem.
+  near(layoutSecret(23, 228, 0.6).size, (228 * 0.985) / (23 * 0.6), 1e-9);
+  assert.deepEqual(layoutSecret(23, 228, 0.6).rows, [23]);
+  assert.deepEqual(layoutSecret(24, 228, 0.6), { size: 24, rows: [12, 12] });
+  // 32 characters: 20 fit a row at 18 px, so two rows of 16, at 224.58 / 9.6 = 23.4 px.
+  plan = layoutSecret(32, 228, 0.6);
+  assert.deepEqual(plan.rows, [16, 16]);
+  near(plan.size, 224.58 / 9.6, 1e-9);
+  // 128 characters: 23 fit at 16 px, six rows of 22 or 21, at 224.58 / 13.2 = 17.0 px.
+  plan = layoutSecret(128, 228, 0.6);
+  assert.deepEqual(plan.rows, [22, 22, 21, 21, 21, 21]);
+  near(plan.size, 224.58 / 13.2, 1e-9);
+  // A passphrase that does not fit keeps its size and breaks between words only.
+  assert.deepEqual(layoutSecret(31, 228, 0.6, { pieces: [8, 8, 8, 7] }), { size: 18, rows: [8, 8, 8, 7] });
+  assert.deepEqual(layoutSecret(15, 228, 0.6, { pieces: [8, 7] }).rows, [15]);
+  // The smaller list: the size is given, only the rows are worked out.
+  assert.deepEqual(layoutSecret(20, 162, 0.6, { fixed: 15 }), { size: 15, rows: [10, 10] }); // 17 fit
+  assert.deepEqual(layoutSecret(20, 400, 0.6, { fixed: 15 }), { size: 15, rows: [20] });
+  assert.deepEqual(layoutSecret(31, 162, 0.6, { fixed: 15, pieces: [8, 8, 8, 7] }), { size: 15, rows: [8, 8, 8, 7] });
+  // Nothing is promised for a box that is unknown or absurdly narrow, or a
+  // word wider than the box: the text is left to wrap where it must.
+  assert.deepEqual(layoutSecret(20, 0, 0.6), { size: 0, rows: null });
+  assert.deepEqual(layoutSecret(20, -24, 0.6), { size: 0, rows: null });
+  assert.deepEqual(layoutSecret(20, 300, 0), { size: 0, rows: null });
+  assert.deepEqual(layoutSecret(0, 300, 0.6), { size: 0, rows: null });
+  assert.equal(layoutSecret(128, 60, 0.6).rows, null);
+  assert.equal(layoutSecret(40, 100, 0.6, { pieces: [11, 11, 9, 9] }).rows, null);
+
+  // Whatever the box and the face, every row fits and nothing is lost.
+  for (const advance of [0.5, 0.6, 0.602, 0.65]) {
+    for (let width = 90; width <= 700; width += 7) {
+      for (const length of [4, 6, 12, 13, 20, 21, 32, 33, 64, 65, 128]) {
+        const { size, rows } = layoutSecret(length, width, advance);
+        if (!rows) continue;
+        assert.equal(rows.reduce((a, b) => a + b, 0), length);
+        assert.ok(Math.max(...rows) * size * advance <= width, `${length} characters in ${width}px at ${size}px`);
+        assert.ok(size >= 16 && size <= 36);
+        // Two neighbouring rows never fit on one line, so the rows are what is seen.
+        for (let i = 1; i < rows.length; i += 1) assert.ok((rows[i - 1] + rows[i]) * size * advance > width, `${length} in ${width}: ${rows} at ${size}`);
+        assert.ok(rows.length === 1 || Math.min(...rows) >= 4, `${length} in ${width}: ${rows}`);
+      }
+    }
+  }
+});
+
 test('the code never reaches for Math.random, storage or the console itself', async () => {
   const source = await readFile(new URL('../tools/password-generator/tool.js', import.meta.url), 'utf8');
   assert.doesNotMatch(source, /Math\s*\.\s*random/);
   assert.doesNotMatch(source, /console\s*\./);
-  assert.doesNotMatch(source, /localStorage|sessionStorage|document\.title|location\b|history\b|innerHTML|fetch\(/);
+  assert.doesNotMatch(source, /localStorage|sessionStorage|document\.title|document\.cookie|history\b|innerHTML|fetch\(|window\.name/);
+  // The address is read in one place only (to tell a change of language from
+  // leaving the tool) and never written.
+  assert.deepEqual(source.match(/\blocation\b[\w.]*/g), ['location.hash']);
+  assert.match(source, /decodeURIComponent\(location\.hash\);/);
   // The only thing ever handed to the store is the options object.
   assert.deepEqual(source.match(/ctx\.store\.\w+\([^)]*\)/g), ["ctx.store.set('options', opts)", "ctx.store.get('options', null)"]);
 });
@@ -440,6 +649,7 @@ const secret = (page) => page.locator(`${ROOT} [data-secret="main"]`).textConten
 const mode = (page, index) => page.locator(`${ROOT} .segmented__label`).nth(index).click();
 const freshButton = (page) => page.locator(`${ROOT} .btn-row .btn`).nth(1);
 const stat = (page, name) => page.locator(`${ROOT} [data-stat="${name}"]`).textContent();
+const waitForText = (page, selector, text) => page.waitForFunction(([sel, wanted]) => document.querySelector(sel)?.textContent === wanted, [selector, text]);
 const noSidewaysScroll = async (page, label) => {
   const [scroll, client] = await page.evaluate(() => [document.documentElement.scrollWidth, document.documentElement.clientWidth]);
   assert.ok(scroll <= client, `${label}: page is ${scroll}px wide in a ${client}px window`);
@@ -586,9 +796,23 @@ test('character sets: the last one cannot be switched off; look-alikes and custo
     assert.equal(await status.innerText(), '');
     assert.equal(await page.locator(`${ROOT} [data-option="customSymbols"]`).isVisible(), false);
 
+    const before = await secret(page);
     await box('lower').click();
     assert.equal(await box('lower').isChecked(), true, 'the last set stays on');
-    assert.equal(await status.innerText(), strings.en.lastSet);
+    await waitForText(page, `${ROOT} fieldset [role="status"]`, strings.en.lastSet);
+    assert.equal(await secret(page), before, 'a refused change does not swap the password');
+
+    // Trying again is explained again: the line is emptied and refilled, so a
+    // screen reader announces it a second time instead of staying silent.
+    await page.evaluate((sel) => {
+      window.__seen = [];
+      new MutationObserver(() => window.__seen.push(document.querySelector(sel).textContent)).observe(document.querySelector(sel), { childList: true, characterData: true, subtree: true });
+    }, `${ROOT} fieldset [role="status"]`);
+    await page.locator(`${ROOT} [data-option="lower"]`).focus();
+    await page.keyboard.press('Space');
+    assert.equal(await box('lower').isChecked(), true, 'from the keyboard too');
+    await page.waitForFunction((text) => window.__seen.length >= 2 && window.__seen[window.__seen.length - 1] === text, strings.en.lastSet);
+    assert.deepEqual(await page.evaluate(() => window.__seen), ['', strings.en.lastSet]);
     assert.match(await secret(page), /^[a-z]{20}$/);
 
     await box('digits').check();
@@ -610,11 +834,27 @@ test('character sets: the last one cannot be switched off; look-alikes and custo
     // Only the symbols asked for.
     const custom = page.locator(`${ROOT} [data-option="customSymbols"]`);
     assert.equal(await custom.getAttribute('placeholder'), DEFAULT_SYMBOLS);
+    const used = page.locator(`${ROOT} [data-used="symbols"]`);
+    assert.equal(await used.textContent(), DEFAULT_SYMBOLS, 'an empty box means the usual set, and says so');
     await custom.fill('#+ a1');
     const pw = await secret(page);
     assert.match(pw, /^[a-zA-Z0-9#+]{128}$/);
     assert.match(pw, /[#+]/);
     assert.equal(await custom.getAttribute('aria-invalid'), null);
+    // What is really in use is spelled out, so nothing is dropped silently:
+    // "€" and "§" are not used, full-width "！" counts as "!", and "|" goes
+    // with the look-alikes.
+    assert.equal(await used.textContent(), '#+');
+    assert.equal(await page.locator(`${ROOT} .field:has([data-option="customSymbols"])`).innerText().then((text) => text.includes(strings.en.symbolsUsed.replace('{symbols}', '#+'))), true);
+    assert.ok((await custom.getAttribute('aria-describedby')).split(' ').includes(await used.evaluate((el) => el.parentElement.id)));
+    await custom.fill('€§！|😀-');
+    assert.equal(await used.textContent(), '!|-');
+    assert.match(await secret(page), /^[a-zA-Z0-9!|-]{128}$/);
+    await box('noLookalike').check();
+    assert.equal(await used.textContent(), '!-');
+    assert.match(await secret(page), /^[a-km-zA-HJ-NP-Z2-9!-]{128}$/);
+    await box('noLookalike').uncheck();
+    await custom.fill('#+ a1');
 
     // Nothing usable: said plainly, and the usual set carries on.
     const symbolsError = page.locator(`${ROOT} .field:has([data-option="customSymbols"]) .error`);
@@ -622,6 +862,8 @@ test('character sets: the last one cannot be switched off; look-alikes and custo
     assert.equal(await custom.getAttribute('aria-invalid'), 'true');
     assert.equal(await symbolsError.innerText(), strings.en.symbolsError);
     assert.match(await secret(page), /[^a-zA-Z0-9]/);
+    assert.equal(await used.textContent(), DEFAULT_SYMBOLS);
+    assert.ok((await custom.getAttribute('aria-describedby')).split(' ').includes(await symbolsError.getAttribute('id')));
     await custom.fill('');
     assert.equal(await custom.getAttribute('aria-invalid'), null);
     assert.equal(await symbolsError.isVisible(), false);
@@ -660,9 +902,10 @@ test('passphrase: word list loads only when asked for, words come from it, optio
     assert.ok(text.includes(strings.en.wordsNote.replace('{count}', '7,776')));
     const credit = page.locator(`${ROOT} [data-attribution]`);
     assert.equal(await credit.innerText(), 'Word list: EFF Large Wordlist by the Electronic Frontier Foundation, used under CC BY 3.0 US.');
-    assert.deepEqual(await credit.locator('a').evaluateAll((links) => links.map((a) => [a.textContent, a.href, a.rel])), [
-      ['EFF Large Wordlist', 'https://www.eff.org/dice', 'noopener noreferrer'],
-      ['CC BY 3.0 US', 'https://creativecommons.org/licenses/by/3.0/us/', 'noopener noreferrer'],
+    // They open like any other link: no new tab without a word of warning.
+    assert.deepEqual(await credit.locator('a').evaluateAll((links) => links.map((a) => [a.textContent, a.href, a.rel, a.target, a.lang])), [
+      ['EFF Large Wordlist', 'https://www.eff.org/dice', 'noopener noreferrer', '', 'en'],
+      ['CC BY 3.0 US', 'https://creativecommons.org/licenses/by/3.0/us/', 'noopener noreferrer', '', 'en'],
     ]);
 
     await page.locator(`${ROOT} [data-option="words"]`).fill('8');
@@ -839,6 +1082,24 @@ test('privacy: only options are stored; secrets never reach storage, the URL, th
       title: document.title,
       cookie: document.cookie,
       status: [...document.querySelectorAll('[role="status"], #toast')].map((el) => el.textContent).join('\n'),
+      // Every string hanging off window, the window's name and the history entry.
+      globals: [
+        ...Object.getOwnPropertyNames(window).map((name) => {
+          try {
+            return typeof window[name] === 'string' ? window[name] : '';
+          } catch {
+            return '';
+          }
+        }),
+        window.name,
+        JSON.stringify(history.state),
+      ].join('\n'),
+      // The whole page (attributes included) apart from the boxes that show the secrets.
+      markup: (() => {
+        const copy = document.documentElement.cloneNode(true);
+        copy.querySelectorAll('[data-secret]').forEach((node) => node.remove());
+        return copy.outerHTML;
+      })(),
       stored: JSON.parse(localStorage.getItem('benri:password-generator:options')),
       keys: Object.keys(localStorage).filter((k) => k.startsWith('benri:password-generator:')),
     }));
@@ -987,6 +1248,577 @@ test('all ten languages: every mode mounts cleanly and nothing scrolls sideways 
       await page.locator(`${ROOT} [data-option="length"]`).fill('20');
     }
     assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+// ------------------------------------------------- old browsers, bad state ----
+
+test('opens and works in a browser from 2020: no Object.hasOwn, .at(), structuredClone, unit formatting or ResizeObserver', async () => {
+  const site = await open({ viewport: { width: 768, height: 900 } });
+  try {
+    await site.page.addInitScript(() => {
+      delete Object.hasOwn;
+      delete Object.groupBy;
+      for (const name of ['at', 'findLast', 'findLastIndex', 'toSorted', 'toReversed', 'toSpliced', 'with']) delete Array.prototype[name];
+      delete String.prototype.at;
+      delete String.prototype.replaceAll;
+      delete globalThis.structuredClone;
+      delete window.ResizeObserver;
+      // Safari before 14.1 and Chrome before 77 refuse style: 'unit'.
+      const Real = Intl.NumberFormat;
+      function Old(locale, options) {
+        if (options && options.style === 'unit') throw new RangeError('Value unit out of range for Intl.NumberFormat options property style');
+        return new Real(locale, options);
+      }
+      Old.prototype = Real.prototype;
+      Old.supportedLocalesOf = Real.supportedLocalesOf;
+      Intl.NumberFormat = Old;
+      // Options saved on an earlier visit: this is what used to stop the tool opening.
+      if (!localStorage.getItem('benri:password-generator:options')) {
+        localStorage.setItem('benri:password-generator:options', JSON.stringify({ mode: 'pin', pinLength: 12, separator: 'dot', words: 5 }));
+      }
+    });
+    await site.goto('password-generator');
+    const { page } = site;
+    assert.deepEqual(await page.evaluate(() => [typeof Object.hasOwn, typeof [].at, typeof window.ResizeObserver, typeof structuredClone]), ['undefined', 'undefined', 'undefined', 'undefined']);
+    assert.match(await secret(page), /^[0-9]{12}$/);
+    assert.equal(await stat(page, 'entropy'), '39 bits');
+    // No unit formatting: the figure is still given, worded without a plural.
+    assert.equal(await stat(page, 'crack'), strings.en.unitSecond.replace('{n}', '50'));
+
+    await mode(page, 1);
+    await page.waitForFunction((sel) => document.querySelector(sel)?.textContent, `${ROOT} [data-secret="main"]`);
+    const words = (await secret(page)).split('.');
+    assert.equal(words.length, 5);
+    for (const w of words) assert.ok(WORDS.includes(w), w);
+    assert.equal(await stat(page, 'crack'), strings.en.unitYear.replace('{n}', '45'));
+
+    await mode(page, 0);
+    assert.equal((await secret(page)).length, 20);
+    await freshButton(page).click();
+    await page.locator(`${ROOT} [data-option="noLookalike"]`).check();
+    assert.doesNotMatch(await secret(page), /[0Oo1lI|]/);
+
+    // Without ResizeObserver the fit follows the window instead.
+    const size = () => page.locator(`${ROOT} [data-secret="main"]`).evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
+    const wide = await size();
+    await page.setViewportSize({ width: 320, height: 700 });
+    await page.waitForFunction(([sel, before]) => parseFloat(getComputedStyle(document.querySelector(sel)).fontSize) < before, [`${ROOT} [data-secret="main"]`, wide]);
+    assert.equal((await visualRows(page, `${ROOT} [data-secret="main"]`)).length, 1);
+    await noSidewaysScroll(page, 'old browser at 320 px');
+
+    // And it opens again on the next visit, with what was chosen.
+    await page.reload();
+    await page.waitForSelector(`${ROOT} [data-secret="main"]`);
+    assert.equal(await page.locator(`${ROOT} [data-option="noLookalike"]`).isChecked(), true);
+    assert.equal((await secret(page)).length, 20);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('no translation leaves the fallback time wording unfilled', () => {
+  for (const lang of LANG_CODES) {
+    for (const key of ['unitSecond', 'unitMinute', 'unitHour', 'unitDay', 'unitMonth', 'unitYear']) {
+      assert.match(strings[lang][key], /\{n\}/, `${lang}.${key}`);
+      assert.notEqual(strings[lang][key].replace('{n}', '').trim(), '', `${lang}.${key}`);
+    }
+    assert.equal(new Set(['unitSecond', 'unitMinute', 'unitHour', 'unitDay', 'unitMonth', 'unitYear'].map((key) => strings[lang][key])).size, 6, lang);
+  }
+});
+
+test('damaged saved options never stop the tool opening', async () => {
+  const site = await open();
+  try {
+    await site.goto('password-generator');
+    const { page } = site;
+    const cases = [
+      ['{', /^.{20}$/],
+      ['', /^.{20}$/],
+      ['"text"', /^.{20}$/],
+      ['123', /^.{20}$/],
+      ['true', /^.{20}$/],
+      ['null', /^.{20}$/],
+      ['[]', /^.{20}$/],
+      ['[1,2,3]', /^.{20}$/],
+      ['{"mode":{"a":1},"length":"<b>","words":1e308,"pinLength":-1,"separator":"__proto__","customSymbols":{"x":1},"more":"yes","lower":0}', /^.{20}$/],
+      ['{"mode":"passphrase","separator":"constructor"}', /^[a-z]+(-[a-z]+)+$/],
+      ['{"mode":"passphrase","separator":"toString","words":7,"capitalize":"no","number":null}', /^[a-z]+(-[a-z]+){6,}$/],
+      ['{"mode":"passphrase","separator":["dot"],"words":"12"}', /^[a-z]+(-[a-z]+){4,}$/],
+      ['{"mode":"pin","pinLength":1e400}', /^[0-9]{6}$/],
+      ['{"mode":"pin","pinLength":99}', /^[0-9]{12}$/],
+      ['{"mode":"PIN","length":0.5}', /^.{20}$/],
+      ['{"mode":"random","length":128,"customSymbols":"\\ud83d\\ude00\\ud83d","symbols":true,"lower":false,"upper":false,"digits":false}', /^[!-/:-@[-`{-~]{128}$/],
+      ['{"mode":"random","lang":"xx-??","locale":"not a tag","length":8}', /^.{8}$/],
+      [JSON.stringify({ mode: 'random', customSymbols: '<img src=x onerror=alert(1)>'.repeat(400), length: 12 }), /^.{12}$/],
+    ];
+    for (const [value, shape] of cases) {
+      await page.evaluate((v) => localStorage.setItem('benri:password-generator:options', v), value);
+      await page.reload();
+      await page.waitForFunction((sel) => document.querySelector(sel)?.textContent, `${ROOT} [data-secret="main"]`);
+      assert.match(await secret(page), shape, value.slice(0, 60));
+      assert.equal(await page.locator(`${ROOT} [role="alert"]`).count(), 0, value.slice(0, 60));
+      // Every control is there and can be used.
+      await freshButton(page).click();
+      assert.match(await secret(page), shape, value.slice(0, 60));
+      assert.equal(await page.locator(`${ROOT} h2`).count(), 1);
+    }
+    // A damaged language choice (the shell's own key) does not stop it either.
+    await page.evaluate(() => localStorage.setItem('benri:lang', '"xx-??"'));
+    await page.goto(`${site.url}#/password-generator`);
+    await page.waitForFunction((sel) => document.querySelector(sel)?.textContent, `${ROOT} [data-secret="main"]`);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+// ------------------------------------------------------ fit, wrap, copy ----
+
+// The text of an element line by line, as laid out on screen.
+function visualRows(page, selector) {
+  return page.locator(selector).evaluate((el) => {
+    const rows = new Map();
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      for (let i = 0; i < node.length; i += 1) {
+        const range = document.createRange();
+        range.setStart(node, i);
+        range.setEnd(node, i + 1);
+        const top = Math.round(range.getBoundingClientRect().top);
+        rows.set(top, (rows.get(top) || '') + node.data[i]);
+      }
+    }
+    return [...rows.entries()].sort((a, b) => a[0] - b[0]).map((row) => row[1]);
+  });
+}
+
+// True when every character of the element lies inside its box (nothing spills or is cut off).
+function staysInside(page, selector) {
+  return page.locator(selector).evaluate((el) => {
+    const box = el.closest('.output');
+    const style = getComputedStyle(box);
+    const inner = box.getBoundingClientRect();
+    const minX = inner.left + parseFloat(style.borderLeftWidth) + parseFloat(style.paddingLeft) - 0.5;
+    const maxX = inner.right - parseFloat(style.borderRightWidth) - parseFloat(style.paddingRight) + 0.5;
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    return box.scrollWidth <= box.clientWidth && [...range.getClientRects()].every((r) => r.left >= minX && r.right <= maxX);
+  });
+}
+
+for (const [width, name] of [
+  [768, 'a tablet (two columns)'],
+  [740, 'a phone held sideways'],
+  [1024, 'a small laptop'],
+  [360, 'a phone'],
+  [320, 'a small phone'],
+]) {
+  test(`the secret fits its box on ${name}: one line when possible, never a stray character, never cut off`, async () => {
+    const site = await open({ viewport: { width, height: 800 } });
+    try {
+      await site.goto('password-generator');
+      const { page } = site;
+      const main = `${ROOT} [data-secret="main"]`;
+      const number = page.locator(`${ROOT} [data-option="length"]`);
+
+      // The default password is never broken in two.
+      for (let i = 0; i < 3; i += 1) {
+        assert.deepEqual((await visualRows(page, main)).map((row) => row.length), [20], `${width}px`);
+        assert.ok(await staysInside(page, main));
+        await freshButton(page).click();
+      }
+      assert.ok((await page.locator(main).evaluate((el) => parseFloat(getComputedStyle(el).fontSize))) >= 16);
+
+      // Longer ones go on even rows: no "31 + 1".
+      for (const length of [21, 24, 32, 33, 48, 64, 65, 100, 128]) {
+        await number.fill(String(length));
+        const text = await secret(page);
+        const rows = await visualRows(page, main);
+        assert.equal(rows.join(''), text);
+        const sizes = rows.map((row) => row.length);
+        assert.ok(Math.max(...sizes) - Math.min(...sizes) <= 1, `${length} characters at ${width}px: rows of ${sizes}`);
+        assert.ok(await staysInside(page, main), `${length} characters at ${width}px`);
+        assert.ok((await page.locator(main).evaluate((el) => parseFloat(getComputedStyle(el).fontSize))) >= 16);
+      }
+      await noSidewaysScroll(page, `${width}px, 128 characters`);
+
+      // The list of extra ones follows the same rule.
+      await page.locator(`${ROOT} [data-option="more"]`).check();
+      for (const length of [20, 128]) {
+        await number.fill(String(length));
+        for (let i = 0; i < 5; i += 1) {
+          const sel = `${ROOT} li:nth-child(${i + 1}) [data-secret="extra"]`;
+          const sizes = (await visualRows(page, sel)).map((row) => row.length);
+          assert.equal(sizes.reduce((a, b) => a + b, 0), length);
+          assert.ok(Math.max(...sizes) - Math.min(...sizes) <= 1, `extra ${i + 1}, ${length} characters at ${width}px: rows of ${sizes}`);
+          assert.ok(await staysInside(page, sel));
+        }
+      }
+      await number.fill('20');
+
+      // Passphrases break between words and nowhere else, whatever joins them.
+      await mode(page, 1);
+      await page.waitForFunction((sel) => document.querySelector(sel)?.textContent, main);
+      await page.locator(`${ROOT} [data-option="number"]`).check();
+      for (const count of ['5', '12']) {
+        await page.locator(`${ROOT} [data-option="words"]`).fill(count);
+        for (const [separator, mark] of [['hyphen', '-'], ['space', ' '], ['dot', '.'], ['underscore', '_'], ['none', '']]) {
+          await page.locator(`${ROOT} [data-option="separator"]`).selectOption(separator);
+          for (const sel of [main, `${ROOT} li:nth-child(1) [data-secret="extra"]`, `${ROOT} li:nth-child(5) [data-secret="extra"]`]) {
+            const pieces = await page.locator(`${sel} > span`).allTextContents();
+            const rows = await visualRows(page, sel);
+            assert.equal(rows.join(''), await page.locator(sel).textContent());
+            if (rows.length > 1) {
+              assert.equal(pieces.length, Number(count), 'one piece per word');
+              // Each piece is one word of the list, with its digit and separator if it has them.
+              pieces.forEach((piece, i) => {
+                const word = (i < pieces.length - 1 && mark ? piece.slice(0, -mark.length) : piece).replace(/[0-9]$/, '');
+                assert.ok(WORDS.includes(word), `${separator}: "${piece}"`);
+              });
+              // Each line on screen is a run of whole pieces.
+              let at = 0;
+              for (const row of rows) {
+                let line = '';
+                while (line.length < row.length) {
+                  line += pieces[at];
+                  at += 1;
+                }
+                assert.equal(line, row, `${count} words joined by ${separator} at ${width}px: a word is split across lines (${JSON.stringify(rows)})`);
+              }
+            }
+            assert.ok(await staysInside(page, sel), `${count} words, ${separator}, ${width}px`);
+          }
+        }
+      }
+      await noSidewaysScroll(page, `${width}px, passphrase`);
+
+      // A PIN is always on one line.
+      await mode(page, 2);
+      for (const digits of ['4', '12']) {
+        await page.locator(`${ROOT} [data-option="pinLength"]`).fill(digits);
+        assert.deepEqual((await visualRows(page, main)).map((row) => row.length), [Number(digits)]);
+        assert.ok(await staysInside(page, main));
+      }
+      assert.deepEqual(site.errors, []);
+    } finally {
+      await site.close();
+    }
+  });
+}
+
+test('the fit follows the window when it is resized or turned', async () => {
+  const site = await open({ viewport: { width: 1280, height: 800 } });
+  try {
+    await site.goto('password-generator');
+    const { page } = site;
+    const main = `${ROOT} [data-secret="main"]`;
+    const size = () => page.locator(main).evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
+    const text = await secret(page);
+    assert.equal(await size(), 32);
+    let last = 32;
+    for (const width of [768, 320, 700, 1280]) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.waitForFunction(([sel, before]) => parseFloat(getComputedStyle(document.querySelector(sel)).fontSize) !== before, [main, last]);
+      last = await size();
+      assert.deepEqual(await visualRows(page, main), [text], `${width}px: the same password, still on one line`);
+      assert.ok(await staysInside(page, main), `${width}px`);
+    }
+    assert.equal(last, 32);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('selecting the secret by hand and copying it gives exactly the secret, however it is wrapped', async () => {
+  const site = await open({ viewport: { width: 320, height: 700 }, contextOptions: { permissions: ['clipboard-read', 'clipboard-write'] } });
+  try {
+    await site.goto('password-generator');
+    const { page } = site;
+    const main = `${ROOT} [data-secret="main"]`;
+    const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
+    const check = async (label) => {
+      const text = await secret(page);
+      assert.ok((await visualRows(page, main)).length > 1, `${label}: wrapped`);
+      // A click selects the whole box.
+      await page.locator(`${ROOT} .output`).first().click();
+      assert.equal(await page.evaluate(() => getSelection().toString()), text, `${label}: selection`);
+      await page.keyboard.press('Control+C');
+      assert.equal(await clipboard(), text, `${label}: copied by hand`);
+      assert.equal(await page.locator(main).innerText(), text, `${label}: as read out`);
+      await page.evaluate(() => navigator.clipboard.writeText(''));
+      await page.locator(`${ROOT} .btn--primary`).click();
+      await page.waitForFunction(() => document.getElementById('toast')?.textContent);
+      assert.equal(await clipboard(), text, `${label}: Copy button`);
+      assert.doesNotMatch(text, /[\u200b\u00ad\n\r\t]/, 'no invisible break characters in the secret');
+    };
+    await page.locator(`${ROOT} [data-option="length"]`).fill('128');
+    await check('128 characters');
+
+    await page.locator(`${ROOT} [data-option="more"]`).check();
+    const fourth = page.locator(`${ROOT} li:nth-child(4) [data-secret="extra"]`);
+    const extra = await fourth.textContent();
+    assert.equal(extra.length, 128);
+    await fourth.click();
+    await page.keyboard.press('Control+C');
+    assert.equal(await clipboard(), extra);
+    await page.getByRole('button', { name: strings.en.copyNth.replace('{n}', '4') }).click();
+    assert.equal(await clipboard(), extra);
+    await page.locator(`${ROOT} [data-option="more"]`).uncheck();
+
+    await mode(page, 1);
+    await page.waitForFunction((sel) => document.querySelector(sel)?.textContent, main);
+    await page.locator(`${ROOT} [data-option="words"]`).fill('12');
+    await page.locator(`${ROOT} [data-option="capitalize"]`).check();
+    await page.locator(`${ROOT} [data-option="number"]`).check();
+    for (const separator of ['space', 'none', 'underscore', 'hyphen', 'dot']) {
+      await page.locator(`${ROOT} [data-option="separator"]`).selectOption(separator);
+      await check(`passphrase joined by ${separator}`);
+    }
+    assert.equal((await secret(page)).split('.').length, 12);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+// -------------------------------------------- language switch, colour, voice ----
+
+test('a change of language keeps the very same secrets; leaving the tool forgets them', async () => {
+  const site = await open();
+  try {
+    await site.goto('password-generator');
+    const { page } = site;
+    const main = `${ROOT} [data-secret="main"]`;
+    const shown = async () => [await secret(page), ...(await page.locator(`${ROOT} [data-secret="extra"]`).allTextContents())];
+    const switchTo = async (lang) => {
+      await page.selectOption('#lang-select', lang);
+      await page.waitForFunction((name) => document.querySelector('h1')?.textContent === name, strings[lang].name);
+      await page.waitForSelector(main);
+    };
+    await page.locator(`${ROOT} [data-option="more"]`).check();
+    await page.locator(`${ROOT} [data-option="length"]`).fill('24');
+    const before = await shown();
+    assert.equal(before.length, 6);
+
+    // Someone half-way through using a password must not find another in its place.
+    await switchTo('ar');
+    assert.deepEqual(await shown(), before);
+    assert.equal(await page.locator(`${ROOT} .result__label`).innerText(), strings.ar.labelRandom);
+    assert.equal(await stat(page, 'strength'), strings.ar.veryStrong);
+    await switchTo('ja');
+    assert.deepEqual(await shown(), before);
+    // Still nowhere but on screen.
+    const stored = await page.evaluate(() => JSON.stringify(Object.entries(localStorage)) + JSON.stringify(Object.entries(sessionStorage)) + location.href + document.title);
+    for (const s of before) assert.ok(!stored.includes(s));
+    // "New password" still works afterwards.
+    await freshButton(page).click();
+    const fresh = await shown();
+    assert.ok(fresh.every((s) => !before.includes(s)));
+
+    // Passphrases (with their word breaks) and PINs are carried over too.
+    await mode(page, 1);
+    await page.waitForFunction((sel) => document.querySelector(sel)?.textContent, main);
+    await page.locator(`${ROOT} [data-option="separator"]`).selectOption('none');
+    const phrases = await shown();
+    const pieces = await page.locator(`${main} > span`).allTextContents();
+    await switchTo('de');
+    assert.deepEqual(await shown(), phrases);
+    assert.deepEqual(await page.locator(`${main} > span`).allTextContents(), pieces);
+    assert.equal(await stat(page, 'entropy'), '64 Bit');
+    await mode(page, 2);
+    const pins = await shown();
+    await switchTo('en');
+    assert.deepEqual(await shown(), pins);
+
+    // Leaving for another page is different: nothing is kept for the return.
+    await page.evaluate(() => {
+      location.hash = '#/';
+    });
+    await page.waitForSelector('#tool-tray a');
+    await page.evaluate(() => {
+      location.hash = '#/password-generator';
+    });
+    await page.waitForSelector(main);
+    const back = await shown();
+    assert.equal(back.length, 6);
+    assert.ok(back.every((s) => !pins.includes(s)), 'new PINs after coming back');
+
+    // Leaving, changing language on the home page, then coming back: also new.
+    await page.locator(`${ROOT} [data-option="pinLength"]`).fill('12');
+    const twelve = await shown();
+    await page.evaluate(() => {
+      location.hash = '#/';
+    });
+    await page.waitForSelector('#tool-tray a');
+    await page.selectOption('#lang-select', 'fr');
+    await page.evaluate(() => {
+      location.hash = '#/password-generator';
+    });
+    await page.waitForSelector(main);
+    assert.ok((await shown()).every((s) => /^[0-9]{12}$/.test(s) && !twelve.includes(s)));
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('digits and symbols are tinted with enough contrast in both themes, and nothing is drawn behind them', async () => {
+  const luminance = (rgb) => {
+    const [r, g, b] = rgb
+      .match(/[\d.]+/g)
+      .slice(0, 3)
+      .map((v) => Number(v) / 255)
+      .map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrast = (a, b) => {
+    const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+    return (hi + 0.05) / (lo + 0.05);
+  };
+  near(contrast('rgb(255, 255, 255)', 'rgb(0, 0, 0)'), 21, 1e-9);
+  near(contrast('rgb(118, 118, 118)', 'rgb(255, 255, 255)'), 4.54, 0.01); // the well-known #767676 on white
+
+  for (const colorScheme of ['light', 'dark']) {
+    const site = await open({ colorScheme });
+    try {
+      await site.goto('password-generator');
+      const { page } = site;
+      // Underscores sit lowest on the line, where a marker stripe would be.
+      await page.locator(`${ROOT} [data-option="customSymbols"]`).fill('_');
+      await page.locator(`${ROOT} [data-option="more"]`).check();
+      for (const sel of [`${ROOT} [data-secret="main"]`, `${ROOT} li:nth-child(2) [data-secret="extra"]`]) {
+        const seen = await page.locator(sel).evaluate((el) => {
+          const box = el.closest('.output');
+          const behind = [];
+          for (let node = el; node && node !== box.parentElement; node = node.parentElement) behind.push([getComputedStyle(node).backgroundImage, getComputedStyle(node).backgroundColor]);
+          const colour = (kind) => getComputedStyle(el.querySelector(`[data-kind="${kind}"]`)).color;
+          return { behind, digit: colour('digit'), symbol: colour('symbol'), letter: colour('letter') };
+        });
+        // One flat colour behind the text: the box's own.
+        assert.ok(seen.behind.every(([image]) => image === 'none'), `${colorScheme}: ${JSON.stringify(seen.behind)}`);
+        const flat = seen.behind.map(([, colour]) => colour).filter((colour) => !/rgba\(.*, 0\)$|transparent/.test(colour));
+        assert.equal(flat.length, 1, `${colorScheme}: ${JSON.stringify(seen.behind)}`);
+        for (const kind of ['digit', 'symbol', 'letter']) {
+          assert.ok(contrast(seen[kind], flat[0]) >= 4.5, `${colorScheme} ${kind}: ${seen[kind]} on ${flat[0]} is ${contrast(seen[kind], flat[0]).toFixed(2)}:1`);
+        }
+        // Tinted, but colour is not the only cue: the face is monospace with a slashed zero asked for.
+        assert.notEqual(seen.digit, seen.letter);
+        assert.notEqual(seen.symbol, seen.letter);
+        const face = await page.locator(sel).evaluate((el) => [getComputedStyle(el).fontFamily, getComputedStyle(el).fontVariantNumeric]);
+        assert.match(face[0], /mono/i);
+        assert.match(face[1], /slashed-zero/);
+      }
+      assert.deepEqual(site.errors, []);
+    } finally {
+      await site.close();
+    }
+  }
+});
+
+test('screen readers: quiet on opening, one line after a change, and the first passphrase is announced too', async () => {
+  const site = await open();
+  try {
+    await site.goto('password-generator');
+    const { page } = site;
+    const live = `${ROOT} > div > [role="status"]`;
+    await page.waitForTimeout(900);
+    assert.equal(await page.locator(live).textContent(), '', 'nothing is announced just for opening the page');
+
+    await freshButton(page).click();
+    await waitForText(page, live, strings.en.updated.replace('{strength}', strings.en.veryStrong));
+    // The secret itself is never read out unasked.
+    assert.ok(!(await page.locator(live).textContent()).includes(await secret(page)));
+
+    // First visit to Passphrase: the word list has to arrive first, and the
+    // announcement used to be lost on the way.
+    await mode(page, 1);
+    await waitForText(page, live, strings.en.updated.replace('{strength}', strings.en.strong));
+    await mode(page, 2);
+    await waitForText(page, live, strings.en.updated.replace('{strength}', strings.en.weak));
+
+    // A change of language is not news about the password either.
+    await page.selectOption('#lang-select', 'es');
+    await page.waitForFunction((name) => document.querySelector('h1')?.textContent === name, strings.es.name);
+    await page.waitForTimeout(900);
+    assert.equal(await page.locator(live).textContent(), '');
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('Korean text breaks between words, not inside them', async () => {
+  const site = await open({ lang: 'ko', viewport: { width: 360, height: 740 } });
+  try {
+    await site.goto('password-generator');
+    const { page } = site;
+    assert.equal(await page.locator(`${ROOT} .note`).first().evaluate((el) => getComputedStyle(el).wordBreak), 'keep-all');
+    // Every line of the long hint ends where a word ends.
+    const hint = strings.ko.crackHint;
+    const rows = await visualRows(page, `${ROOT} .stats + div .note:first-child`);
+    assert.ok(rows.length > 2);
+    assert.equal(rows.join(''), hint);
+    let at = 0;
+    for (const row of rows.slice(0, -1)) {
+      at += row.length;
+      assert.ok(hint[at - 1] === ' ' || hint[at] === ' ', `a line ends inside a word: "${row}"`);
+    }
+    await noSidewaysScroll(page, 'ko');
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('the mode switch: on a phone the choices fill their rows; on a desk it is only as wide as its words', async () => {
+  const measure = (page) => page.evaluate((root) => {
+    const tray = document.querySelector(`${root} .segmented`);
+    const style = getComputedStyle(tray);
+    const box = tray.getBoundingClientRect();
+    const inner = box.width - parseFloat(style.paddingInlineStart) - parseFloat(style.paddingInlineEnd) - parseFloat(style.borderInlineStartWidth) - parseFloat(style.borderInlineEndWidth);
+    const gap = parseFloat(style.columnGap) || 0;
+    const rows = new Map();
+    for (const label of tray.querySelectorAll('.segmented__label')) {
+      const b = label.getBoundingClientRect();
+      const key = Math.round(b.top);
+      rows.set(key, [...(rows.get(key) || []), b.width]);
+    }
+    return { inner, gap, tray: box.width, page: document.documentElement.clientWidth, rows: [...rows.values()] };
+  }, ROOT);
+
+  for (const [lang, width] of [['en', 320], ['de', 360], ['ar', 320], ['fr', 390]]) {
+    const site = await open({ lang, viewport: { width, height: 740 } });
+    try {
+      await site.goto('password-generator');
+      const { page } = site;
+      const m = await measure(page);
+      assert.ok(m.rows.length > 1, `${lang} at ${width}px is expected to need two rows`);
+      for (const row of m.rows) {
+        const used = row.reduce((sum, w) => sum + w, 0) + m.gap * (row.length - 1);
+        near(used, m.inner, 1.5);
+      }
+      // Still one press each, and the lone choice on the last row works.
+      await mode(page, 2);
+      assert.match(await secret(page), /^\d{6}$/);
+      await noSidewaysScroll(page, `${lang} ${width}`);
+      assert.deepEqual(site.errors, []);
+    } finally {
+      await site.close();
+    }
+  }
+
+  const site = await open({ lang: 'en', viewport: { width: 1280, height: 800 } });
+  try {
+    await site.goto('password-generator');
+    const m = await measure(site.page);
+    assert.equal(m.rows.length, 1);
+    assert.ok(m.tray < m.page / 2, `the switch is ${m.tray}px wide on a ${m.page}px page`);
   } finally {
     await site.close();
   }

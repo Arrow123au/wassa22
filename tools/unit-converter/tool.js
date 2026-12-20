@@ -7,7 +7,7 @@
 // once, at the very end. So 0.1 m is exactly 10 cm, 1 TiB is exactly
 // 8,796,093,022,208 bits, and there is no 0.30000000000000004 anywhere.
 
-import { h, field, select, copyButton, numberInput, readNumber, parseLocaleNumber, debounce, icon, nextId } from '../../assets/js/ui.js';
+import { h, field, select, copyButton, numberInput, parseLocaleNumber, icon, nextId } from '../../assets/js/ui.js';
 
 // ------------------------------------------------------- exact fractions ----
 
@@ -34,13 +34,20 @@ const pow10 = (k) => 10n ** BigInt(k);
 
 // A decimal that terminates within this many significant digits is shown whole.
 const EXACT_DIGITS = 13;
+// …and the number that was typed is echoed whole up to this many.
+const ECHO_DIGITS = 21;
+
+// Powers of ten beyond this are refused: "1e999999" would otherwise be a
+// number with a million digits, and the page would stop answering.
+const MAX_EXPONENT = 400;
 
 function parseDecimal(text) {
   const m = /^([+-]?)(\d*)\.?(\d*)(?:e([+-]?\d+))?$/i.exec(String(text).trim());
   if (!m || (!m[2] && !m[3])) return null;
+  const e = Number(m[4] || 0);
+  if (Math.abs(e) > MAX_EXPONENT) return null;
   let n = BigInt(m[2] + m[3]);
   let d = pow10(m[3].length);
-  const e = Number(m[4] || 0);
   if (e > 0) n *= pow10(e);
   else if (e < 0) d *= pow10(-e);
   return frac(m[1] === '-' ? -n : n, d);
@@ -60,6 +67,57 @@ export function toRational(x) {
   return p && q && q.n !== 0n ? div(p, q) : null;
 }
 
+/** The longest text read as a number. Anything longer is refused, not cut short. */
+export const MAX_INPUT = 60;
+
+const DIGIT_ZEROS = [0x0660, 0x06f0, 0x0966, 0xff10]; // Arabic-Indic, Persian, Devanagari, full-width
+const PLAIN_DECIMAL = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
+
+/**
+ * The number a person typed, digit for digit.
+ *
+ * The shared reader decides what the text means in this language (is "1.234"
+ * one and a bit, or one thousand and something?). The digits themselves are
+ * then kept whole instead of going through a floating-point number, which
+ * drops whatever comes after the 15th to 17th digit: "99999999999999.99" would
+ * come back as "…98" and 9007199254740993 as "…992".
+ *
+ * Returns { value, text }: the exact fraction, and the same number as plain
+ * ASCII ("-1234.56", "1.5e3"). Returns null when the text is not a number.
+ */
+export function readTyped(text, locale = 'en') {
+  let s = '';
+  for (const ch of String(text ?? '').trim()) {
+    const cp = ch.codePointAt(0);
+    const zero = DIGIT_ZEROS.find((start) => cp >= start && cp <= start + 9);
+    s += zero ? String(cp - zero) : ch;
+  }
+  // The same tidying the shared reader does, so both see the same text.
+  s = s
+    .replace(/[\s\u00a0\u202f\u2009'’_]/g, '')
+    .replace(/[\u2212\u2012\u2013\uff0d]/g, '-')
+    .replace(/[\u066b\uff0e\u3002]/g, '.')
+    .replace(/[\u066c\u060c\uff0c\u3001]/g, ',');
+  const m = /^([^e]*)(e[+-]?\d+)?$/i.exec(s);
+  if (!m) return null;
+  const [, body, power = ''] = m;
+  // Read without the power of ten, so a big one cannot overflow the reader.
+  const value = parseLocaleNumber(body, locale);
+  if (!Number.isFinite(value)) return null;
+  // Either the commas group and the dot is the decimal mark, or the other way
+  // round: the right reading is the one the shared reader arrived at.
+  for (const reading of [body.replace(/,/g, ''), body.replace(/\./g, '').replace(',', '.')]) {
+    if (!PLAIN_DECIMAL.test(reading) || Number(reading) !== value) continue;
+    const exact = parseDecimal(reading + power);
+    return exact && { value: exact, text: reading + power };
+  }
+  // Not reached while the two readers tidy text the same way; if they ever
+  // differ, the shared reader's (rounded) answer is still the right number.
+  const whole = parseLocaleNumber(s, locale);
+  const rounded = Number.isFinite(whole) ? toRational(whole) : null;
+  return rounded && { value: rounded, text: String(whole) };
+}
+
 /**
  * Round an exact fraction for display.
  * Returns { mantissa, exponent, exact }: `mantissa` is a plain decimal string
@@ -73,8 +131,11 @@ export function toRational(x) {
  * - Everything else keeps `sig` significant digits (and never fewer digits
  *   than the whole-number part needs).
  * - From 10^15 up, and below 10^-6, the result is given as mantissa × 10^n.
+ *
+ * `full` moves the second rule's limit: a number someone typed is echoed with
+ * up to 21 of its digits, and written out plainly while it has that few.
  */
-export function toDecimal(r, sig = 10) {
+export function toDecimal(r, sig = 10, full = EXACT_DIGITS) {
   let { n } = r;
   const { d } = r;
   if (n === 0n) return { mantissa: '0', exponent: null, exact: true };
@@ -107,11 +168,13 @@ export function toDecimal(r, sig = 10) {
     return { digits: (carried ? q / 10n : q).toString(), exp: carried ? e + 1 : e, exact: num % den === 0n };
   };
   const count = e >= 15 || e < -6 ? sig : Math.max(sig, e + 1);
-  let res = round(Math.max(count, EXACT_DIGITS));
+  let res = round(Math.max(count, full));
   if (!res.exact) res = round(count);
   const { digits, exp, exact } = res;
 
-  if (exp >= 15 || exp < -6) return scientific(digits, exp, exact);
+  // (An exact figure can only get here with 10^15 or more when it was typed:
+  // nothing else is given more than 13 digits.)
+  if (exp < -6 || exp >= 21 || (exp >= 15 && !exact)) return scientific(digits, exp, exact);
   const whole = exp >= 0 ? digits.slice(0, exp + 1).padEnd(exp + 1, '0') : '0';
   const rest = (exp >= 0 ? digits.slice(exp + 1) : '0'.repeat(-exp - 1) + digits).replace(/0+$/, '');
   return { mantissa: sign + whole + (rest ? `.${rest}` : ''), exponent: null, exact };
@@ -130,7 +193,7 @@ export function canonical(dec) {
 //   extra   off:  offset added before scaling (temperature)
 //           inv:  the unit is base = inv / value (litres per 100 km)
 //           ls:   the symbol is a word, so it comes from strings.js ("s_" + ls)
-//           pl:   …and has singular/plural forms ("s_" + ls + "_one"/"_other")
+//           pl:   …and has plural forms ("s_" + ls + "_one" / "_other" / "_few" / "_many")
 //           bp:   byte prefix: the symbol is bp + the local byte symbol (B, or o in French)
 //           note: key of a short explanation shown when the unit is in use
 
@@ -222,8 +285,8 @@ export const CATEGORIES = [
       u('l', 'L', '1', 'metric'),
       u('m3', 'm³', '1000', 'metric'),
       u('cm3', 'cm³', '0.001', 'metric'),
-      u('tsp', null, '0.005', 'metric', { ls: 'tsp', note: 'spoon' }),
-      u('tbsp', null, '0.015', 'metric', { ls: 'tbsp', note: 'spoon' }),
+      u('tsp', null, '0.005', 'metric', { ls: 'tsp', pl: true, note: 'spoon' }),
+      u('tbsp', null, '0.015', 'metric', { ls: 'tbsp', pl: true, note: 'spoon' }),
       u('cup', null, '0.25', 'metric', { ls: 'cup', pl: true, note: 'cup' }),
       u('uscup', null, '0.2365882365', 'us', { ls: 'uscup', pl: true, note: 'cup' }),
       u('usfloz', 'US fl oz', '0.0295735295625', 'us'),
@@ -257,8 +320,8 @@ export const CATEGORIES = [
       u('ns', 'ns', '0.000000001'),
       u('usec', 'µs', '0.000001'),
       u('ms', 'ms', '0.001'),
-      u('s', null, '1', null, { ls: 'sec' }),
-      u('min', null, '60', null, { ls: 'min' }),
+      u('s', null, '1', null, { ls: 'sec', pl: true }),
+      u('min', null, '60', null, { ls: 'min', pl: true }),
       u('h', null, '3600', null, { ls: 'h', pl: true }),
       u('d', null, '86400', null, { ls: 'd', pl: true }),
       u('wk', null, '604800', null, { ls: 'wk', pl: true }),
@@ -331,7 +394,9 @@ export const CATEGORIES = [
   },
 ];
 
-const CAT = Object.fromEntries(CATEGORIES.map((c) => [c.id, { ...c, byId: Object.fromEntries(c.units.map((x) => [x.id, x])) }]));
+// Looked up through Maps, so that a name like "constructor" or "__proto__"
+// (from damaged saved state, say) is simply not found.
+const CAT = new Map(CATEGORIES.map((c) => [c.id, { ...c, byId: new Map(c.units.map((x) => [x.id, x])) }]));
 
 // Where a traditional unit is the one people there actually reach for.
 const LOCAL_DEFAULTS = {
@@ -349,9 +414,9 @@ const LOCAL_DEFAULTS = {
  *   'zero'          zero has no counterpart across the L/100 km relation
  */
 export function convertRational(categoryId, fromId, toId, value) {
-  const cat = CAT[categoryId];
-  const from = cat?.byId[fromId];
-  const to = cat?.byId[toId];
+  const cat = CAT.get(categoryId);
+  const from = cat?.byId.get(fromId);
+  const to = cat?.byId.get(toId);
   const x = value !== null && typeof value === 'object' ? value : toRational(value);
   if (!from || !to || !x) return { ok: false, reason: 'invalid' };
   if (cat.positive && x.n < 0n) return { ok: false, reason: 'negative' };
@@ -384,32 +449,71 @@ const SUPERSCRIPT = { '-': '⁻', 0: '⁰', 1: '¹', 2: '²', 3: '³', 4: '⁴',
 const superscript = (n) => Array.from(String(n), (ch) => SUPERSCRIPT[ch]).join('');
 
 const SWAP_ICON = ['M7 20V4', 'm3 8 4-4 4 4', 'M17 4v16', 'm13 16 4 4 4-4'];
-const BIDI_MARKS = /[\u200e\u200f\u061c]/g;
+const BIDI_MARKS = /[\u200e\u200f\u061c\u2066-\u2069]/g;
 const RTL_SCRIPT = /[\u0590-\u08ff]/;
 const DASH = '—';
-const FULL = { maximumSignificantDigits: 21 }; // the digits are already chosen; Intl must not round again
+// The plural forms a word unit can take besides the general one ("other").
+const PLURAL_FORMS = ['one', 'few', 'many'];
+// The sizes a figure steps down through until it fits on one line.
+const RESULT_SIZES = ['', 'var(--step-2)', 'var(--step-1)', 'var(--step-0)'];
+const SMALL_SIZES = ['', 'var(--step--1)', '0.75rem'];
+const same = (a, b) => a.n === b.n && a.d === b.d;
 
 export default {
   mount(root, ctx) {
     const { t, fmt, store } = ctx;
+    let alive = true;
 
     // ------------------------------------------------------- formatting --
+    // toDecimal() has already chosen the digits, exactly; here they are only
+    // dressed for the language. The whole part goes through Intl (as a BigInt
+    // once it is too long for a plain number) and the decimals are added by
+    // hand: browsers from before 2022 turn a decimal string into a
+    // floating-point number first, and would change every digit after the 17th.
+    const parts = new Intl.NumberFormat(ctx.locale).formatToParts(-1.5);
+    const decimalMark = parts.find((p) => p.type === 'decimal')?.value || '.';
+    const minusSign = parts.find((p) => p.type === 'minusSign')?.value || '-';
+    const localDigits = Array.from({ length: 10 }, (_, i) => fmt.number(i));
+    const wholePart = (whole, options) => {
+      // Up to 15 digits a plain number is exact, in every browser there is.
+      if (whole.length <= 15) return fmt.number(Number(whole), options);
+      try {
+        return fmt.number(BigInt(whole), options);
+      } catch {
+        return fmt.number(Number(whole), options); // rounded beats not opening
+      }
+    };
+    const write = (mantissa, grouped) => {
+      const [, minus, whole, decimals] = /^(-?)(\d+)(?:\.(\d+))?$/.exec(mantissa);
+      let text = wholePart(whole, grouped ? undefined : { useGrouping: false });
+      if (decimals) text += decimalMark + Array.from(decimals, (d) => localDigits[d]).join('');
+      return minus ? minusSign + text : text;
+    };
     const show = (dec) => {
-      const m = fmt.number(dec.mantissa, FULL);
+      const m = write(dec.mantissa, true);
       return dec.exponent == null ? m : `${m} × 10${superscript(dec.exponent)}`;
     };
     // What lands on the clipboard: the number alone, no thousands separators,
     // so it pastes cleanly into a form or a spreadsheet.
     const plain = (dec) => {
-      const m = fmt.number(dec.mantissa, { ...FULL, useGrouping: false }).replace(BIDI_MARKS, '');
+      const m = write(dec.mantissa, false).replace(BIDI_MARKS, '');
       return dec.exponent == null ? m : `${m}e${dec.exponent}`;
+    };
+    // Which plural form a word unit takes after this figure: "1 day", "3 days";
+    // in Arabic "3 أيام", "11 يومًا", "100 يوم". A long whole number is judged
+    // by its last two digits (a floating-point number would get them wrong),
+    // which is all that tells these forms apart in the ten languages.
+    const pluralOf = (dec) => {
+      const digits = dec.mantissa.replace('-', '');
+      const short = dec.exponent != null || digits.includes('.') || digits.length <= 15;
+      const form = fmt.plural(short ? Math.abs(Number(canonical(dec))) : 100 + Number(digits.slice(-2)));
+      return PLURAL_FORMS.includes(form) ? form : 'other';
     };
     const symbolOf = (unit, dec) => {
       if (unit.bp != null) return unit.bp + t('s_byte');
       if (!unit.ls) return unit.sym;
       if (!unit.pl) return t(`s_${unit.ls}`);
-      const n = dec ? Number(canonical(dec)) : 1;
-      return t(`s_${unit.ls}_${fmt.plural(n) === 'one' ? 'one' : 'other'}`);
+      return t(`s_${unit.ls}_${dec ? pluralOf(dec) : 'one'}`);
     };
     const nameOf = (unit) => t(`u_${unit.id}`);
     const labelOf = (unit) => {
@@ -420,8 +524,8 @@ export default {
     // A number with its unit, kept together and in reading order whatever the
     // direction of the page: "24 km" stays left-to-right inside Arabic text,
     // "24 ساعة" runs right-to-left, and the figure itself ("-5", "3 × 10¹⁶")
-    // is always left-to-right.
-    const figure = (dec, attrs) => h('span', { dir: 'ltr', ...attrs }, show(dec));
+    // is always left-to-right and never wraps in the middle (see fit()).
+    const figure = (dec, attrs) => h('span', { dir: 'ltr', 'data-figure': '', style: { whiteSpace: 'nowrap' }, ...attrs }, show(dec));
     const dirOf = (symbol) => (RTL_SCRIPT.test(symbol) ? 'rtl' : 'ltr');
     const quantity = (dec, unit) => {
       const symbol = symbolOf(unit, dec);
@@ -431,39 +535,44 @@ export default {
     const isolate = (text) => `\u2066${text.replace(/ /g, '\u00a0')}\u2069`;
 
     // ------------------------------------------------------------ state --
+    // Whatever was saved is checked piece by piece: a damaged entry must not
+    // keep the tool from opening.
     const saved = store.get('state', null) || {};
-    let catId = CAT[saved.cat] ? saved.cat : CATEGORIES[0].id;
-    const chosen = saved.units && typeof saved.units === 'object' && !Array.isArray(saved.units) ? { ...saved.units } : {};
-
-    function pairFor(id) {
-      const cat = CAT[id];
-      const fallback = LOCAL_DEFAULTS[ctx.lang]?.[id] || cat.defaults;
-      const kept = Array.isArray(chosen[id]) ? chosen[id] : [];
-      const from = cat.byId[kept[0]] ? kept[0] : fallback[0];
-      let to = cat.byId[kept[1]] ? kept[1] : fallback[1];
-      if (to === from) to = cat.units.find((x) => x.id !== from).id;
-      return [from, to];
+    let catId = typeof saved.cat === 'string' && CAT.has(saved.cat) ? saved.cat : CATEGORIES[0].id;
+    const chosen = {};
+    for (const [id, cat] of CAT) {
+      const kept = saved.units?.[id];
+      if (Array.isArray(kept) && cat.byId.has(kept[0]) && cat.byId.has(kept[1]) && kept[0] !== kept[1]) chosen[id] = [kept[0], kept[1]];
     }
+
+    const pairFor = (id) => chosen[id] || LOCAL_DEFAULTS[ctx.lang]?.[id] || CAT.get(id).defaults;
 
     // The value is kept as typed. If the language changed since, a number like
     // "1.234" could now read differently (1.234 in English, 1234 in German), so
-    // it is rewritten the way the new language writes it.
+    // it is rewritten the way the new language writes it — digit for digit.
     function initialText() {
-      const text = typeof saved.value === 'string' ? saved.value.slice(0, 60) : '1';
-      if (!saved.locale || saved.locale === ctx.locale) return text;
+      const text = typeof saved.value === 'string' && saved.value.length <= MAX_INPUT ? saved.value : '1';
+      if (typeof saved.locale !== 'string' || saved.locale === ctx.locale) return text;
       try {
-        const before = parseLocaleNumber(text, saved.locale);
-        if (!Number.isFinite(before) || parseLocaleNumber(text, ctx.locale) === before) return text;
-        const dec = toDecimal(toRational(before), 17);
-        const rewritten = dec.exponent == null ? plain(dec) : String(before);
-        return parseLocaleNumber(rewritten, ctx.locale) === before ? rewritten : text;
+        const before = readTyped(text, saved.locale);
+        if (!before) return text;
+        const now = readTyped(text, ctx.locale);
+        if (now && same(now.value, before.value)) return text;
+        const rewritten = before.text.replace('.', decimalMark);
+        const check = readTyped(rewritten, ctx.locale);
+        return check && same(check.value, before.value) ? rewritten : text;
       } catch {
         return text; // a saved locale this browser does not know
       }
     }
 
+    let keptValue = initialText();
     function save() {
-      store.set('state', { cat: catId, units: chosen, value: input.value.slice(0, 60), locale: ctx.locale });
+      // A number too long to read is not kept: cut short it would come back
+      // as a different number.
+      const typed = input.value.trim();
+      if (typed.length <= MAX_INPUT) keptValue = typed;
+      store.set('state', { cat: catId, units: chosen, value: keptValue, locale: ctx.locale });
     }
 
     // --------------------------------------------------------- controls --
@@ -486,7 +595,7 @@ export default {
       },
     );
 
-    const input = numberInput({ value: initialText(), locale: ctx.locale, enterkeyhint: 'done', dataset: { role: 'value' }, oninput: changed });
+    const input = numberInput({ value: keptValue, locale: ctx.locale, enterkeyhint: 'done', dataset: { role: 'value' }, oninput: changed });
     const errorEl = h('p', { class: 'error', id: nextId('uc-error'), hidden: true });
     const valueField = field(t('value'), input);
     valueField.append(errorEl);
@@ -536,12 +645,17 @@ export default {
     const copyResult = copyButton(() => resultCopy, { label: t('copyResult') });
     copyResult.dataset.role = 'copy-result';
 
-    // Screen readers hear one sentence after typing pauses.
+    // Screen readers hear one sentence once typing pauses: the answer, or
+    // what is in its way.
     const status = h('p', { class: 'visually-hidden', role: 'status' });
     let statusText = '';
-    const announce = debounce(() => {
-      status.textContent = statusText;
-    }, 800);
+    let statusTimer = 0;
+    const announce = () => {
+      clearTimeout(statusTimer);
+      statusTimer = setTimeout(() => {
+        status.textContent = statusText;
+      }, 800);
+    };
 
     // -------------------------------------------- the value in every unit --
     const listTitleId = nextId('uc-all');
@@ -552,7 +666,8 @@ export default {
       rows = cat.units.map((unit, i) => {
         const name = h('span', null, nameOf(unit));
         const value = h('span', { style: { fontWeight: '600', fontVariantNumeric: 'tabular-nums', overflowWrap: 'anywhere' }, dataset: { role: 'row-value' } });
-        const row = { unit, name, value, copy: '' };
+        const text = h('div', { class: 'row row--between', style: { flex: '1 1 0', minInlineSize: '0', alignItems: 'baseline', gap: '0 1rem' } }, name, value);
+        const row = { unit, name, value, text, copy: '' };
         row.button = copyButton(() => row.copy, { label: t('copyUnit', { unit: nameOf(unit) }), compact: true });
         row.el = h(
           'li',
@@ -563,11 +678,13 @@ export default {
               flexWrap: 'nowrap',
               gap: '0.5rem',
               paddingBlock: '0.125rem',
-              paddingInline: '0.875rem 0.25rem',
+              paddingInline: '0.6875rem 0.25rem',
+              // Coloured for the unit converted to: a mark that shows in both themes.
+              borderInlineStart: '0.1875rem solid transparent',
               borderBlockEnd: i === cat.units.length - 1 ? '0' : '1px solid var(--line)',
             },
           },
-          h('div', { class: 'row row--between', style: { flex: '1 1 0', minInlineSize: '0', alignItems: 'baseline', gap: '0 1rem' } }, name, value),
+          text,
           row.button,
         );
         return row;
@@ -595,7 +712,7 @@ export default {
     }
 
     function showCategory() {
-      const cat = CAT[catId];
+      const cat = CAT.get(catId);
       const [from, to] = pairFor(catId);
       fillUnits(fromSelect, cat, from);
       fillUnits(toSelect, cat, to);
@@ -605,17 +722,19 @@ export default {
     }
 
     function update() {
-      const cat = CAT[catId];
-      const from = cat.byId[fromSelect.value];
-      const to = cat.byId[toSelect.value];
+      const cat = CAT.get(catId);
+      const from = cat.byId.get(fromSelect.value);
+      const to = cat.byId.get(toSelect.value);
       const typed = input.value.trim();
-      const number = typed === '' ? NaN : readNumber(input);
-      const x = Number.isFinite(number) ? toRational(number) : null;
+      const tooLong = typed.length > MAX_INPUT;
+      const x = typed === '' || tooLong ? null : readTyped(typed, ctx.locale)?.value || null;
 
       let error = '';
       let hint = '';
       let answer = null;
-      if (typed !== '' && !x) {
+      if (tooLong) {
+        error = t('errTooLong', { max: isolate(fmt.number(MAX_INPUT)) });
+      } else if (typed !== '' && !x) {
         error = t('errNotNumber', { example: isolate(fmt.number(12.5)) });
       } else if (x) {
         const res = convertRational(cat.id, from.id, to.id, x);
@@ -635,14 +754,18 @@ export default {
         input.removeAttribute('aria-describedby');
       }
 
-      const entered = x ? toDecimal(x, 17) : null;
-      if (entered) resultLabel.replaceChildren(quantity(entered, from), answer && !answer.exact ? ' ≈' : ' =');
+      // The value as it was understood, in full up to 21 digits. "=" is only
+      // written when neither side of it has been rounded.
+      const entered = x ? toDecimal(x, 10, ECHO_DIGITS) : null;
+      const exactly = Boolean(answer && answer.exact && entered.exact);
+      if (entered) resultLabel.replaceChildren(quantity(entered, from), answer && !exactly ? ' ≈' : ' =');
       else resultLabel.replaceChildren(t('enterValue'));
 
       if (answer) {
         const symbol = symbolOf(to, answer);
         resultValue.dir = dirOf(symbol);
-        resultValue.replaceChildren(figure(answer, { dataset: { role: 'result-number' } }), ' ', h('span', { class: 'result__unit' }, symbol));
+        // The unit stays readable when a long figure has stepped the type down.
+        resultValue.replaceChildren(figure(answer, { dataset: { role: 'result-number' } }), ' ', h('span', { class: 'result__unit', style: { fontSize: 'max(0.55em, 0.75rem)' } }, symbol));
         resultCopy = plain(answer);
       } else {
         resultValue.dir = 'ltr';
@@ -657,11 +780,12 @@ export default {
       // "1 km = 0.6213711922 mi", when that is not already what is on screen.
       const one = toRational(1);
       const proportional = !cat.absolute && !from.inv && !to.inv;
-      if (answer && proportional && (x.n !== 1n || x.d !== 1n)) {
+      if (answer && proportional && !same(x, one)) {
         const rate = toDecimal(convertRational(cat.id, from.id, to.id, one).value);
         rateEl.replaceChildren(quantity(toDecimal(one), from), rate.exact ? ' = ' : ' ≈ ', quantity(rate, to));
         rateEl.hidden = false;
       } else {
+        rateEl.replaceChildren();
         rateEl.hidden = true;
       }
 
@@ -670,7 +794,7 @@ export default {
       notesEl.hidden = notes.length === 0;
 
       for (const row of rows) {
-        // The unit being converted from shows the value exactly as entered.
+        // The unit being converted from shows the value as entered.
         let dec = null;
         if (x && !error) {
           if (row.unit.id === from.id) dec = entered;
@@ -689,15 +813,95 @@ export default {
         row.button.disabled = !dec;
         const target = row.unit.id === to.id;
         row.el.style.background = target ? 'var(--sunken)' : '';
+        row.el.style.borderInlineStartColor = target ? 'var(--blue)' : 'transparent';
         row.name.style.fontWeight = target ? '700' : '';
         if (target) row.el.setAttribute('aria-current', 'true');
         else row.el.removeAttribute('aria-current');
       }
 
       if (error || hint) statusText = error || hint;
-      else if (answer) statusText = `${show(entered)} ${nameOf(from)} ${answer.exact ? '=' : '≈'} ${show(answer)} ${nameOf(to)}`;
+      else if (answer) statusText = t(exactly ? 'spokenExact' : 'spokenRounded', { from: nameOf(from), value: show(entered), to: nameOf(to), result: show(answer) });
       else statusText = '';
+      statusText = statusText.replace(BIDI_MARKS, '');
+
+      fit();
     }
+
+    // ------------------------------------------- figures stay in one piece --
+    // A long figure must not wrap in the middle: "9,223,372,036,854,77" over
+    // "5,808" reads as two numbers. So figures do not wrap, and where one is
+    // too wide for its line the type steps down a size. Only when the smallest
+    // size is still too wide may the figure break, rather than run off the
+    // screen.
+    const overflows = (el) => el.scrollWidth > el.clientWidth;
+
+    function fitResult() {
+      const number = resultValue.querySelector('[data-figure]');
+      resultValue.style.fontSize = '';
+      if (!number) return;
+      number.style.whiteSpace = 'nowrap';
+      const unit = resultValue.querySelector('.result__unit');
+      const oneLine = () => !overflows(resultValue) && unit.getBoundingClientRect().top < number.getBoundingClientRect().bottom;
+      // First choice: the number and its unit side by side, with the stroke
+      // of highlighter under both.
+      for (const size of RESULT_SIZES) {
+        resultValue.style.fontSize = size;
+        if (oneLine()) return;
+      }
+      // Otherwise the number on a line of its own, as large as it fits.
+      for (const size of RESULT_SIZES) {
+        resultValue.style.fontSize = size;
+        if (!overflows(resultValue)) return;
+      }
+      number.style.whiteSpace = '';
+    }
+
+    function fit() {
+      fitResult();
+      // [the box that must not overflow, the element whose type steps down]
+      const jobs = [[resultLabel, resultLabel], [rateEl, rateEl], ...rows.map((row) => [row.text, row.value])]
+        .map(([frame, box]) => ({ frame, box, figures: [...box.querySelectorAll('[data-figure]')] }))
+        .filter((job) => job.figures.length);
+      for (const job of jobs) {
+        job.box.style.fontSize = '';
+        for (const el of job.figures) el.style.whiteSpace = 'nowrap';
+      }
+      // Every figure is measured before anything is changed, so each step
+      // costs one layout however many rows there are.
+      let waiting = jobs;
+      for (let step = 1; step <= SMALL_SIZES.length && waiting.length; step += 1) {
+        waiting = waiting.filter((job) => overflows(job.frame));
+        for (const job of waiting) {
+          if (step < SMALL_SIZES.length) job.box.style.fontSize = SMALL_SIZES[step];
+          else for (const el of job.figures) el.style.whiteSpace = '';
+        }
+      }
+    }
+
+    // Turning the phone changes how much room there is. Figures are fitted
+    // again on the next frame, so the observer is not answering its own change.
+    // One case must not be answered at all: on a desktop, a scrollbar that
+    // appears with the larger type and goes with the smaller would have two
+    // widths take turns for ever. When they start to, the fit made for the
+    // narrower one stays.
+    const widths = [];
+    let fittedAt = 0;
+    const watcher =
+      typeof ResizeObserver === 'function'
+        ? new ResizeObserver(() => {
+            const width = root.clientWidth;
+            const n = widths.length;
+            if (width === widths[n - 1]) return;
+            const takingTurns = n >= 3 && width === widths[n - 2] && widths[n - 1] === widths[n - 3];
+            if (takingTurns && width > widths[n - 1] && performance.now() - fittedAt < 500) return;
+            widths.push(width);
+            if (n >= 3) widths.shift();
+            fittedAt = performance.now();
+            requestAnimationFrame(() => {
+              if (alive) fit();
+            });
+          })
+        : null;
 
     // ----------------------------------------------------------- layout --
     root.append(
@@ -728,5 +932,12 @@ export default {
 
     showCategory();
     update();
+    watcher?.observe(root);
+
+    return () => {
+      alive = false;
+      clearTimeout(statusTimer);
+      watcher?.disconnect();
+    };
   },
 };
