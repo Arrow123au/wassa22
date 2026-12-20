@@ -411,7 +411,12 @@ function createEngine(ctx) {
     for (const view of views) if (view.showsTimer()) return true;
     return false;
   };
-  const saveTimer = () => store.set('timer', timer);
+  const saveTimer = () => {
+    store.set('timer', timer);
+    // Asks the shell to load this tool on any page while there is a countdown
+    // to carry on with, or an alarm nobody has seen yet (see resume() below).
+    store.set('wake', timer.status === 'running' || (timer.status === 'done' && !timer.seen));
+  };
   const saveWatch = () => store.set('stopwatch', watch);
 
   // -- sound ----------------------------------------------------------------

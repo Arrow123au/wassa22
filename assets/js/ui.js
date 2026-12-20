@@ -265,7 +265,9 @@ export function parseLocaleNumber(text, locale = 'en') {
     .replace(/[\s\u00a0\u202f\u2009'’_]/g, '')
     .replace(/[\u2212\u2012\u2013\uff0d]/g, '-') // minus sign look-alikes
     .replace(/[\u066b\uff0e\u3002]/g, '.') // Arabic decimal, full-width period, ideographic full stop
-    .replace(/[\u066c\uff0c\u3001]/g, ','); // Arabic thousands, full-width comma, ideographic comma
+    // Arabic thousands, the Arabic comma (what an Arabic keyboard types for a
+    // decimal mark), full-width comma, ideographic comma
+    .replace(/[\u066c\u060c\uff0c\u3001]/g, ',');
   if (!/^[+-]?[\d.,]*\d[\d.,]*(e[+-]?\d+)?$/i.test(s)) return NaN;
 
   const exp = s.match(/e[+-]?\d+$/i)?.[0] || '';

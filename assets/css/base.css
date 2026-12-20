@@ -732,6 +732,12 @@ input[type='range'] {
 .segmented__label:hover {
   color: var(--ink);
 }
+/* Full-size targets where a finger does the pressing. */
+@media (pointer: coarse), (max-width: 40rem) {
+  .segmented__label {
+    min-block-size: var(--control-h);
+  }
+}
 .segmented__input:checked + .segmented__label {
   background: var(--surface);
   color: var(--ink);

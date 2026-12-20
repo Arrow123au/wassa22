@@ -30,6 +30,7 @@ const CORE = [
   'assets/js/ui.js',
   'locales/core.js',
   'assets/icons/icon.svg',
+  'assets/icons/icon-192.png', // shown on the timer's notification
   ...TOOL_IDS.flatMap((id) => [`tools/${id}/tool.js`, `tools/${id}/strings.js`]),
   // Everything else a tool loads, so each one works on a first offline open.
   // tests/sw.test.mjs fails if a file under tools/ is missing from this list.

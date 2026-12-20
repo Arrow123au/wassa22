@@ -1756,11 +1756,12 @@ test('resume(): a page reloaded on another tool can carry the stored timer on', 
     await tm(page, 'go').click();
     await hop(page, 'text-counter', '#tool-text-counter textarea');
     await reload();
-    // The timer module is not loaded on this page, so nothing is counting…
-    assert.equal(await page.title(), 'Text counter — Benri');
-    assert.equal(await engine(page), null);
+    // The timer page is not open here, but the timer saved `wake: true`, so
+    // the shell loads it and carries the countdown on by itself.
+    assert.equal(await page.evaluate(() => localStorage.getItem('benri:timer:wake')), 'true');
+    await page.waitForFunction(() => /^00:0\d · Text counter — Benri$/.test(document.title));
 
-    // …until the shell asks for it. Asking twice changes nothing.
+    // Asking again, as often as anyone likes, changes nothing.
     await resumeFromShell(page);
     await resumeFromShell(page);
     assert.match(await page.title(), /^00:0\d · Text counter — Benri$/);
@@ -1783,9 +1784,9 @@ test('resume(): a page reloaded on another tool can carry the stored timer on', 
     // A timer that ended while the page was closed: said, with no sound.
     await page.evaluate(() => {
       localStorage.setItem('benri:timer:timer', JSON.stringify({ status: 'running', set: 600000, total: 600000, endAt: Date.now() - 95000, remaining: 0, finishedAt: 0, seen: true }));
+      localStorage.setItem('benri:timer:wake', 'true'); // as a running timer leaves it
     });
     await reload();
-    await resumeFromShell(page);
     await banner.waitFor();
     assert.match(await clean(banner), /^Time is up Finished at \d{1,2}:\d{2} [AP]M Close Open timer$/);
     e = await engine(page);

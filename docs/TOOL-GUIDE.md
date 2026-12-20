@@ -158,6 +158,22 @@ export default {
   ("Days: 3"). Prefer `Intl` for units, dates, lists and durations
   (`ctx.fmt.number(5, { style: 'unit', unit: 'kilometer', unitDisplay: 'long' })`).
 
+### Work that carries on after the page is left
+
+A tool that has to keep going while the person uses another tool (a running
+countdown) keeps that work in a module-level singleton rather than in `mount`,
+and may export a second function:
+
+```js
+export function resume(ctx) { /* start the singleton without building any UI; safe to call twice */ }
+```
+
+While there is something to carry on with, save `ctx.store.set('wake', true)`
+(and `false` when there is not). When the site opens on any page, the shell
+loads every tool whose store says `wake: true` and calls its `resume(ctx)`, so
+a reload on another tool's page does not silence it. `tools/timer/` is the
+example.
+
 ## Tests
 
 `tests/<id>.test.mjs` uses Node's built-in runner and Playwright (already
@@ -186,5 +202,12 @@ checks that all ten languages have the same keys. Cover: the pure logic against
 independently known answers, the main flow in the browser, empty and invalid
 input, the tool mounting cleanly in all ten languages (`LANG_CODES`) with no
 errors and no sideways scroll at 320 px, and state surviving a language switch.
+
+Two Playwright habits that have caused false failures here: `fill()` also
+fires `change`, as leaving the box would, so a box that tidies itself on
+`change` is tidied after every `fill()`; and `check()` throws when a tool
+deliberately unticks the box again (a refused permission) — use `click()` there.
+`site.stopServer()` takes the server away while the page stays open, for
+testing offline use.
 
 Preview by hand: `node tests/serve.mjs` then open `http://localhost:4173/?lang=ar#/<id>`.

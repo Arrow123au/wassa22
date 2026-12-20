@@ -234,6 +234,39 @@ function setMetaDescription(text) {
   if (meta) meta.setAttribute('content', text);
 }
 
+/** What a tool is handed: its strings, the language in use and the shared helpers. */
+function makeCtx(tool) {
+  const info = getLangInfo();
+  return {
+    t: tool.t, // this tool's strings
+    tc: t, // shared strings: copy, clear, reset, download, swap, close, add, remove, start, stop
+    lang: info.code,
+    locale: info.locale,
+    dir: info.dir,
+    fmt,
+    store: makeStore(tool.id),
+    toast,
+    copy: copyText,
+  };
+}
+
+/**
+ * A tool with something still going (a countdown, say) saves `wake: true` in
+ * its store. It is then loaded on whichever page the site opens on and its
+ * exported resume(ctx) is called, so a reload elsewhere does not silence it.
+ */
+function wakeBackgroundTools() {
+  for (const tool of tools) {
+    if (makeStore(tool.id).get('wake') !== true) continue;
+    tool
+      .load()
+      .then((mod) => {
+        if (typeof mod.resume === 'function') mod.resume(makeCtx(tool));
+      })
+      .catch(() => {});
+  }
+}
+
 async function renderTool(tool, token) {
   document.title = `${tool.t('name')} — ${SITE_NAME}`;
   setMetaDescription(tool.t('description'));
@@ -260,20 +293,8 @@ async function renderTool(tool, token) {
   try {
     const mod = await tool.load();
     if (token !== renderToken) return; // navigated away while loading
-    const info = getLangInfo();
-    const ctx = {
-      t: tool.t, // this tool's strings
-      tc: t, // shared strings: copy, clear, reset, download, swap, close, add, remove, start, stop
-      lang: info.code,
-      locale: info.locale,
-      dir: info.dir,
-      fmt,
-      store: makeStore(tool.id),
-      toast,
-      copy: copyText,
-    };
     status.remove();
-    const result = await mod.default.mount(root, ctx);
+    const result = await mod.default.mount(root, makeCtx(tool));
     if (token !== renderToken) {
       if (typeof result === 'function') result();
       return;
@@ -341,6 +362,7 @@ function start() {
   renderFooter();
   render();
   syncThemeColor();
+  wakeBackgroundTools();
 
   window.addEventListener('hashchange', () => render({ moveFocus: true }));
   onLangChange(() => {

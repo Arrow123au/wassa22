@@ -29,6 +29,8 @@ test('parseLocaleNumber reads numbers as people type them', async () => {
       ['−3', 'en', -3],
       ['１２３', 'ja', 123],
       ['١٢٣٫٥', 'ar', 123.5],
+      ['٨٤،٥', 'ar', 84.5], // the comma key on an Arabic keyboard
+      ['84،5', 'ar-u-nu-latn', 84.5],
       ['१२३', 'hi', 123],
       ['.5', 'en', 0.5],
       ['5.', 'en', 5],
