@@ -436,6 +436,7 @@ main {
   margin-block: 0.5rem 1.5rem;
 }
 .tool-page__icon {
+  flex: none;
   color: var(--blue);
   padding-block-start: 0.25rem;
 }
