@@ -1,6 +1,7 @@
-// A dry run of the deploy: the shell steps of .github/workflows/pages.yml run
-// on a copy of the repository, and the folder they make is served and used
-// the way a visitor would: first visit, offline, a new version, a bad deploy.
+// A dry run of the deploy: the build and check steps of
+// .github/workflows/pages.yml run on a copy of the repository, and the folder
+// they make is served and used the way a visitor would: first visit, offline,
+// a new version, a bad deploy.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -13,7 +14,7 @@ import { startServer } from './serve.mjs';
 import { TOOL_IDS } from '../assets/js/config.js';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const canRun = process.platform === 'linux' && spawnSync('bash', ['-c', 'command -v sha256sum && command -v find && command -v sed'], { stdio: 'ignore' }).status === 0;
+const canRun = process.platform === 'linux' && spawnSync('bash', ['-c', 'command -v node'], { stdio: 'ignore' }).status === 0;
 
 /** The `run:` script of each named step in the workflow. */
 function workflowSteps() {
@@ -38,23 +39,22 @@ function workflowSteps() {
 /** A copy of the repository as a checkout would have it. */
 function checkout() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'benri-deploy-'));
-  const skip = new Set(['.git', 'node_modules', 'test-results', '_site']);
-  fs.cpSync(REPO, dir, { recursive: true, filter: (src) => !skip.has(path.basename(src)) });
+  const skip = new Set(['.git', '.claude', 'node_modules', 'test-results', '_site']);
+  fs.cpSync(REPO, dir, { recursive: true, filter: (src) => !path.relative(REPO, src).split(path.sep).some((part) => skip.has(part)) });
   return dir;
 }
 
 // What actions/configure-pages gives as steps.pages.outputs.base_url.
 const BASE_URL = 'https://example.github.io/benri';
 
-/** Runs the workflow's steps that build _site, as the runner would (bash -e -o pipefail). */
-function build(dir, { baseUrl = BASE_URL } = {}) {
+/** Runs the workflow's step that builds _site, as the runner would (bash -e -o pipefail). */
+function buildFor(dir, { baseUrl = BASE_URL } = {}) {
   fs.rmSync(path.join(dir, '_site'), { recursive: true, force: true });
   const steps = workflowSteps();
-  const wanted = [...steps.keys()].filter((name) => /^Collect|^Write the site's address|^Name this version/.test(name));
-  assert.equal(wanted.length, 3, `expected the collect, address and version steps in pages.yml, found: ${[...steps.keys()].join(' / ')}`);
-  let out = '';
+  const wanted = [...steps.keys()].filter((name) => /^Build the site/.test(name));
+  assert.equal(wanted.length, 1, `expected the build step in pages.yml, found: ${[...steps.keys()].join(' / ')}`);
   const env = { ...process.env, BASE_URL: baseUrl };
-  for (const name of wanted) out += execFileSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', steps.get(name)], { cwd: dir, env, encoding: 'utf8', stdio: 'pipe' });
+  const out = execFileSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', steps.get(wanted[0])], { cwd: dir, env, encoding: 'utf8', stdio: 'pipe' });
   return /Version (\w+)/.exec(out)?.[1];
 }
 
@@ -62,38 +62,51 @@ function filesUnder(dir) {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? filesUnder(path.join(dir, e.name)).map((f) => `${e.name}/${f}`) : [e.name]));
 }
 
-test('the deploy publishes exactly the site, with a version, and checks itself', { skip: !canRun && 'needs bash, find, sed and sha256sum' }, () => {
+test('the deploy publishes exactly the site, with a version, and checks itself', { skip: !canRun && 'needs bash and node' }, () => {
+  const build = buildFor;
   const dir = checkout();
   try {
     const version = build(dir);
     assert.match(version, /^[0-9a-f]{16}$/);
     const site = path.join(dir, '_site');
     const files = filesUnder(site);
-    for (const f of ['index.html', 'sw.js', 'manifest.webmanifest', 'robots.txt', 'assets/js/app.js', 'locales/core.js', 'tools/qr-code/vendor/LICENSE']) {
+    for (const f of ['index.html', 'sw.js', 'manifest.webmanifest', 'robots.txt', 'assets/js/app.js', 'locales/core.js', 'tools/qr-code/vendor/LICENSE', '404.html', 'sitemap.xml', 'ja/index.html', 'ja/timer/index.html', 'ar/qr-code/index.html']) {
       assert.ok(files.includes(f), `${f} is not published`);
     }
     const privateOrUnused = files.filter((f) => /^(tests|docs|\.github|\.git|node_modules)\/|^(README\.md|package\.json|\.gitignore)$/.test(f));
     assert.deepEqual(privateOrUnused, []);
     assert.match(fs.readFileSync(path.join(site, 'sw.js'), 'utf8'), new RegExp(`^const VERSION = '${version}';$`, 'm'));
-    // Search engines and link previews get full addresses; the rest of the
-    // page is as in the repository.
+    // Search engines and link previews get full addresses, and the page has
+    // real addresses (tests/site.test.mjs checks every page); the rest of it
+    // is as in the repository.
     const page = fs.readFileSync(path.join(site, 'index.html'), 'utf8');
+    assert.match(page, /<html lang="en" dir="ltr" data-routing="path">/);
+    assert.match(page, /<base href="https:\/\/example\.github\.io\/benri\/" \/>/);
+    assert.match(page, /<link rel="canonical" href="https:\/\/example\.github\.io\/benri\/" \/>/);
     assert.match(page, /<link rel="alternate" hreflang="x-default" href="https:\/\/example\.github\.io\/benri\/" \/>/);
-    assert.match(page, /hreflang="ar" href="https:\/\/example\.github\.io\/benri\/\?lang=ar"/);
+    assert.match(page, /hreflang="ar" href="https:\/\/example\.github\.io\/benri\/ar\/"/);
     assert.match(page, /property="og:image" content="https:\/\/example\.github\.io\/benri\/assets\/icons\/icon-512\.png"/);
     assert.ok(fs.existsSync(path.join(site, 'assets/icons/icon-512.png')));
     assert.doesNotMatch(page, /="\.\//);
     const original = fs.readFileSync(path.join(REPO, 'index.html'), 'utf8');
-    assert.equal(page.replaceAll(`${BASE_URL}/`, './'), original);
+    // The body too, but for the links added to its <noscript> (one to each language).
+    const body = (html) => html.slice(html.indexOf('<body>')).replace(/\n[ \t]*<ul class="home-intro__text">\n(?:[ \t]*<li><a href="[^"]*"[^>]*>[^<]*<\/a><\/li>\n)+[ \t]*<\/ul>/, '');
+    assert.equal(body(page), body(original));
+    assert.equal((page.match(/<li><a href="https:\/\/example\.github\.io\/benri\/[a-z]{2}\/"/g) || []).length, 10);
+    for (const line of original.split('\n').filter((l) => /<script|rel="(stylesheet|modulepreload|manifest|icon|apple-touch-icon)"|<meta (charset|name="viewport"|name="referrer")|http-equiv|content="default-src/.test(l))) {
+      assert.ok(page.includes(line), `published index.html lost: ${line.trim()}`);
+    }
     // Without an address from Pages the deploy stops instead of publishing "./".
     assert.throws(() => build(dir, { baseUrl: '' }));
     assert.equal(build(dir), version);
     // The workflow's own check passes on what was built...
-    const check = workflowSteps().get('Check that the offline copy names every file, and every file exists');
+    const check = workflowSteps().get('Check the built site before publishing it');
     assert.ok(check, 'pages.yml has no check step');
+    assert.match(check, /SITE_DIR=_site node --test tests\/sw\.test\.mjs/);
+    assert.match(check, /tests\/site\.test\.mjs/);
     // Run as on the runner: not as a child of this test run (NODE_TEST_CONTEXT
     // would make the inner `node --test` report to us and exit 0).
-    const env = { ...process.env };
+    const env = { ...process.env, BASE_URL };
     delete env.NODE_TEST_CONTEXT;
     const runCheck = () => execFileSync('bash', ['-eo', 'pipefail', '-c', check], { cwd: dir, env, encoding: 'utf8', stdio: 'pipe' });
     runCheck();
@@ -136,6 +149,8 @@ test('a returning visitor gets a new version whole, never half, and a bad deploy
   const missing = new Set();
   const server = await startServer(0, { root: path.join(dir, '_site'), missing });
   const browser = await chromium().launch();
+  // Built for the address it is served at, as on GitHub Pages.
+  const build = (d) => buildFor(d, { baseUrl: server.url.replace(/\/$/, '') });
   try {
     const v1 = build(dir);
     const context = await browser.newContext({ locale: 'en-US' });

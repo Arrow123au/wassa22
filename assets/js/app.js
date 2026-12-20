@@ -1,7 +1,8 @@
 // The site shell: header, home screen, tool pages, language and theme controls.
 
 import { SITE_NAME, LANGS } from './config.js';
-import { t, fmt, getLang, getLangInfo, setLang, onLangChange, applyDocumentLang } from './i18n.js';
+import { t, fmt, getLang, getLangInfo, setLang, useLang, detectLang, matchLanguage, onLangChange, applyDocumentLang } from './i18n.js';
+import { PATH_MODE, BASE, pageUrl, alternates, readAddress, readHash } from './address.js';
 import { tools, getTool } from './registry.js';
 import { h, clear, icon, select, toast, copyText, makeStore, debounce } from './ui.js';
 
@@ -53,28 +54,140 @@ function syncThemeColor() {
 }
 
 // --------------------------------------------------------------- routing ----
+//
+// Two kinds of address (see address.js). Served from the repository, every
+// page is a hash: #/timer. On the published site (PATH_MODE) every page in
+// every language has its own, B/ja/timer/, and moving between them is done
+// with history.pushState: links are real addresses that work in a new tab
+// and that search engines follow, but clicking one does not reload.
 
 /**
- * What the address names: '' for the home page, a tool id, null for an
- * address that cannot be read (#/%E0%A4%A), or undefined for a plain in-page
- * anchor (#app, the skip link's target), which is not a page of its own.
+ * Hash addresses: what the address names. '' for the home page, a tool id
+ * (or a name that is none), null for an address that cannot be read
+ * (#/%E0%A4%A), or undefined for a plain in-page anchor (#app, the skip
+ * link's target), which is not a page of its own.
  */
 function currentRoute() {
   const hash = location.hash;
   if (hash === '' || hash === '#') return '';
-  if (!hash.startsWith('#/')) return undefined;
-  let raw;
-  try {
-    raw = decodeURIComponent(hash.slice(2));
-  } catch {
-    return null;
-  }
-  // Only the first segment names a tool; tools may use the rest themselves.
-  return raw.trim().split(/[/?]/)[0].toLowerCase();
+  return readHash(hash);
 }
 
-function toolHref(id) {
-  return `#/${id}`;
+/**
+ * Path mode: the page the address names, { lang, id } as readAddress()
+ * gives it. A #/ address (an old link, or a link a tool wrote) names the
+ * page in place of the path, until it is replaced by the page's own address
+ * — also on the "not found" page, where the timer's "Open timer" (#/timer)
+ * must still lead to the timer.
+ */
+function currentPage() {
+  const page = readAddress(location.href);
+  const hash = readHash(location.hash);
+  return hash === undefined ? page : { lang: page.lang, id: hash };
+}
+
+const isPage = (id) => id === '' || Boolean(id && getTool(id));
+
+/** Where a link to home ('') or a tool leads, in the language in use. */
+function pageHref(id = '') {
+  return PATH_MODE ? pageUrl(getLang(), id) : `#/${id}`;
+}
+
+/**
+ * Path mode: the page's own address. B/ (which picks the language by itself)
+ * stays B/ unless the page or a ?lang= names a language; the rest of the
+ * query and an in-page anchor are kept, ?lang= and a #/ address are not.
+ */
+function canonical(page, lang) {
+  const query = new URLSearchParams(location.search);
+  const asked = query.has('lang') && matchLanguage((query.get('lang') || '').trim());
+  const url = new URL(page.lang || page.id || asked ? pageUrl(lang, page.id) : BASE);
+  if (query.has('lang')) {
+    query.delete('lang');
+    url.search = query.toString();
+  } else url.search = location.search;
+  url.hash = readHash(location.hash) === undefined ? location.hash : '';
+  return url.href;
+}
+
+/** Path mode: puts an address in the address bar, as a new step in the history or in place of this one. */
+function setAddress(href, { push = false } = {}) {
+  if (href !== location.href) {
+    if (push) history.pushState(null, '', href);
+    else history.replaceState(history.state, '', href);
+  }
+  syncSkipLink();
+}
+
+/**
+ * Path mode: the head describes the page on screen (its own address and its
+ * language versions), as the published page of that address does, for
+ * search engines that run the page.
+ */
+function describe() {
+  document.querySelectorAll('link[rel="canonical"], link[rel="alternate"][hreflang]').forEach((el) => el.remove());
+  const page = currentPage();
+  if (!isPage(page.id)) return; // "not found" is no page to point anyone to
+  const self = page.lang || page.id ? pageUrl(getLang(), page.id) : BASE;
+  document.head.append(
+    h('link', { rel: 'canonical', href: self }),
+    ...alternates(page.id).map(([hreflang, href]) => h('link', { rel: 'alternate', hreflang, href })),
+  );
+}
+
+let shown = null; // path mode: "lang/id" of the page on screen, or on its way
+
+/**
+ * Path mode: show the page the address now names, after a link, back or
+ * forward, or a #/ address. Any other form of a page's address (a #/ one,
+ * index.html, ?lang=) is replaced by the page's own.
+ */
+async function followAddress() {
+  const page = currentPage();
+  const lang = page.lang || detectLang();
+  if (isPage(page.id)) setAddress(canonical(page, lang));
+  const key = `${lang}/${page.id}`;
+  if (key === shown) {
+    // The same page (an in-page anchor, or the second of the popstate and
+    // hashchange pair a #/ address brings): nothing to draw again.
+    describe();
+    return;
+  }
+  shown = key;
+  if (await updateBeforeNavigating()) return;
+  if (useLang(lang)) drawFrame();
+  render({ moveFocus: true });
+  // Tools were written when every page was a #/ address, and learn that the
+  // page changed from "hashchange" (the timer then puts the time left in front
+  // of the new title). pushState fires nothing, so say it the same way.
+  try {
+    window.dispatchEvent(new HashChangeEvent('hashchange', { newURL: location.href }));
+  } catch {
+    /* a browser without the constructor: the timer catches up on its next tick */
+  }
+}
+
+/**
+ * Path mode: a click on a link to a page of the site opens it in place.
+ * Only a plain click: with a modifier key, the middle button or "open in new
+ * tab" the browser follows the real address. Links that start with "#" are
+ * meant for this page — an anchor, or a #/ address a tool wrote — which
+ * <base href> would otherwise turn into B/#…, the front door.
+ */
+function onLinkClick(event) {
+  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  const link = event.target instanceof Element ? event.target.closest('a[href]') : null;
+  if (!link || (link.target && link.target !== '_self') || link.hasAttribute('download')) return;
+  const raw = link.getAttribute('href');
+  if (raw.startsWith('#')) {
+    event.preventDefault();
+    location.hash = raw; // the hashchange (and popstate) that follows opens a #/ address
+    return;
+  }
+  if (readAddress(link.href).id === null) return; // a file, another site, or no page: the browser's job
+  event.preventDefault();
+  setAddress(link.href, { push: true });
+  followAddress();
 }
 
 // ---------------------------------------------------------------- header ----
@@ -119,7 +232,7 @@ function renderHeader() {
       { class: 'site-header__inner' },
       h(
         'a',
-        { class: 'brand', href: '#/', 'aria-label': `${SITE_NAME} — ${t('allTools')}` },
+        { class: 'brand', href: pageHref(), 'aria-label': `${SITE_NAME} — ${t('allTools')}` },
         h('span', { class: 'brand__name' }, SITE_NAME),
         h('span', { class: 'brand__gloss', lang: 'ja', 'aria-hidden': 'true' }, '便利'),
       ),
@@ -212,7 +325,7 @@ function renderHome() {
           { class: 'tray__cell' },
           h(
             'a',
-            { class: 'tray__link', href: toolHref(tool.id) },
+            { class: 'tray__link', href: pageHref(tool.id) },
             h('span', { class: 'tray__icon' }, icon(tool.icon, { size: 28 })),
             h('span', { class: 'tray__name' }, tool.t('name')),
             h('span', { class: 'tray__desc' }, tool.t('description')),
@@ -315,7 +428,7 @@ async function renderTool(tool, token) {
     h(
       'article',
       { class: 'tool-page' },
-      h('a', { class: 'back-link', href: '#/' }, icon(ICON.back, { size: 18 }), h('span', null, t('allTools'))),
+      h('a', { class: 'back-link', href: pageHref() }, icon(ICON.back, { size: 18 }), h('span', null, t('allTools'))),
       h(
         'header',
         { class: 'tool-page__header' },
@@ -361,7 +474,7 @@ function renderNotFound() {
       'section',
       { class: 'home-intro' },
       h('h1', { class: 'home-intro__title', tabindex: '-1' }, t('notFound')),
-      h('p', null, h('a', { class: 'back-link', href: '#/' }, icon(ICON.back, { size: 18 }), h('span', null, t('allTools')))),
+      h('p', null, h('a', { class: 'back-link', href: pageHref() }, icon(ICON.back, { size: 18 }), h('span', null, t('allTools')))),
     ),
   );
 }
@@ -380,14 +493,19 @@ function render({ moveFocus = false } = {}) {
     cleanupTool = null;
   }
 
-  const route = currentRoute();
-  const id = route === undefined ? '' : route; // a bare #app opens the home page
+  let id;
+  if (PATH_MODE) id = currentPage().id;
+  else {
+    const route = currentRoute();
+    id = route === undefined ? '' : route; // a bare #app opens the home page
+  }
   const tool = id ? getTool(id) : null;
   document.body.dataset.view = tool ? 'tool' : 'home';
 
   if (id === '') renderHome();
   else if (tool) renderTool(tool, token);
   else renderNotFound();
+  if (PATH_MODE) describe();
 
   if (moveFocus) {
     window.scrollTo(0, 0);
@@ -399,6 +517,50 @@ function render({ moveFocus = false } = {}) {
 function renderSkipLink() {
   const link = document.querySelector('.skip-link');
   if (link) link.textContent = t('skipToContent');
+}
+
+/**
+ * Path mode: with <base href>, the skip link's "#app" would name B/#app.
+ * Its click is handled below, but its address should still be this page's.
+ */
+function syncSkipLink() {
+  const link = document.querySelector('.skip-link');
+  if (link && PATH_MODE) link.setAttribute('href', `${location.href.split('#')[0]}#app`);
+}
+
+/** Everything around the page that has words in it. */
+function drawFrame() {
+  renderSkipLink();
+  renderHeader();
+  renderFooter();
+}
+
+/**
+ * Path mode: the language was picked in the menu. The same page in that
+ * language takes the place of this one in the history (the back button
+ * still leads where it did), drawn without a reload.
+ */
+function showInNewLanguage() {
+  const page = currentPage();
+  if (!isPage(page.id)) {
+    render(); // "not found" has no address in another language
+    return;
+  }
+  const lang = getLang();
+  const href = canonical({ lang, id: page.id }, lang);
+  shown = `${lang}/${page.id}`;
+  if (!page.id) {
+    setAddress(href);
+    render();
+    return;
+  }
+  // Tools that keep what was typed through a change of language, and forget
+  // it once the person leaves, check as they close that the address still
+  // names them as #/<id>, as it did when every page was a #/ address. For
+  // that moment it does.
+  setAddress(`${href.split('#')[0]}#/${page.id}`);
+  render();
+  setAddress(href);
 }
 
 // --------------------------------------------------------------- updates ----
@@ -462,9 +624,7 @@ async function updateBeforeNavigating() {
 
 function start() {
   applyDocumentLang();
-  renderSkipLink();
-  renderHeader();
-  renderFooter();
+  drawFrame();
   let focusHeading = false;
   try {
     focusHeading = sessionStorage.getItem(FOCUS_AFTER_RELOAD) === '1';
@@ -472,15 +632,31 @@ function start() {
   } catch {
     /* storage blocked */
   }
+  if (PATH_MODE) {
+    // An old address (B/#/timer, B/?lang=ko, B/index.html) or another form of
+    // this one becomes the page's own, without a reload.
+    const page = currentPage();
+    if (isPage(page.id)) setAddress(canonical(page, getLang()));
+    else syncSkipLink();
+    shown = `${getLang()}/${page.id}`;
+  }
   render({ moveFocus: focusHeading });
   syncThemeColor();
   wakeBackgroundTools();
 
-  window.addEventListener('hashchange', async () => {
+  window.addEventListener('hashchange', async (event) => {
+    if (PATH_MODE) {
+      if (event.isTrusted) followAddress(); // not the one followAddress() sends to the tools
+      return;
+    }
     if (currentRoute() === undefined) return; // an in-page anchor, not a page
     if (await updateBeforeNavigating()) return;
     render({ moveFocus: true });
   });
+  if (PATH_MODE) {
+    window.addEventListener('popstate', () => followAddress());
+    document.addEventListener('click', onLinkClick);
+  }
   // The skip link moves focus without changing the address: #app is not a
   // page, and the back button should not have to step over it.
   document.querySelector('.skip-link')?.addEventListener('click', (event) => {
@@ -488,10 +664,9 @@ function start() {
     app.focus();
   });
   onLangChange(() => {
-    renderSkipLink();
-    renderHeader();
-    renderFooter();
-    render();
+    drawFrame();
+    if (PATH_MODE) showInNewLanguage();
+    else render();
     document.getElementById('lang-select')?.focus();
   });
   const scheme = window.matchMedia('(prefers-color-scheme: dark)');

@@ -8,9 +8,18 @@
 //
 // `site.errors` collects console errors, page errors and CSP violations; most
 // tests should end with `assert.deepEqual(site.errors, [])`.
+//
+// The published site (real addresses such as /ja/timer/) is tested on a build:
+//   const built = await serveBuilt();          // builds and serves it
+//   const site = await open({ server: built });
+//   await site.page.goto(`${built.url}ja/timer/`);
 
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { createRequire } from 'node:module';
 import { startServer } from './serve.mjs';
+import { build } from '../scripts/build-site.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -26,9 +35,39 @@ function loadPlaywright() {
 
 export const LANG_CODES = ['en', 'ja', 'zh', 'es', 'fr', 'de', 'pt', 'ko', 'ar', 'hi'];
 
-export async function open({ lang = 'en', viewport = { width: 1280, height: 800 }, colorScheme = 'light', contextOptions = {} } = {}) {
-  const { chromium } = loadPlaywright();
-  const server = await startServer();
+/**
+ * Builds the published site into a new temporary folder (removed by close())
+ * and serves it at the address it was built for, as GitHub Pages would.
+ */
+export async function serveBuilt() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'benri-built-'));
+  const root = path.join(dir, 'site');
+  const server = await startServer(0, { root });
+  const { version } = await build({ baseUrl: server.url, out: root });
+  let closed = false;
+  return {
+    url: server.url,
+    root,
+    version,
+    async close() {
+      if (!closed) await server.close();
+      closed = true;
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+    async stop() {
+      if (!closed) await server.close();
+      closed = true;
+    },
+  };
+}
+
+/** `server`: a server from serveBuilt() to use instead of serving the repository; close() leaves it running. */
+export async function open({ lang = 'en', viewport = { width: 1280, height: 800 }, colorScheme = 'light', contextOptions = {}, server: given = null } = {}) {
+  // BENRI_BROWSER=firefox (or webkit) runs the same tests in another engine;
+  // Playwright must have that browser installed (PLAYWRIGHT_BROWSERS_PATH).
+  const engine = process.env.BENRI_BROWSER || 'chromium';
+  const chromium = loadPlaywright()[engine];
+  const server = given ? { url: given.url, close: () => given.stop() } : await startServer();
   const browser = await chromium.launch();
   const context = await browser.newContext({ viewport, colorScheme, locale: 'en-US', ...contextOptions });
   const page = await context.newPage();
@@ -58,7 +97,7 @@ export async function open({ lang = 'en', viewport = { width: 1280, height: 800 
     },
     async close() {
       await browser.close();
-      if (!stopped) await server.close();
+      if (!stopped && !given) await server.close();
     },
   };
 }

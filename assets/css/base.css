@@ -333,8 +333,11 @@ main {
 :lang(ja) .segmented__label,
 :lang(ja) .btn {
   /* Japanese has no spaces: break between phrases, not inside a word
-     ("テキスト・リ/ンク"). Browsers without auto-phrase break as before. */
+     ("テキスト・リ/ンク"). Browsers without auto-phrase break as before.
+     A phrase wider than its box (ストップウォッチ at 200 % on a phone)
+     still breaks, as a last resort, rather than leave the screen. */
   word-break: auto-phrase;
+  overflow-wrap: anywhere;
 }
 /* Korean is broken between words, never inside one. Set on the root so that
    it is inherited and any element's own word-break still wins. */

@@ -9,14 +9,19 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { open, LANG_CODES } from './helpers.mjs';
 import { pickLanguage, matchLanguage } from '../assets/js/i18n.js';
+import { readAddress } from '../assets/js/address.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BOOT = fs.readFileSync(path.join(ROOT, 'assets/js/boot.js'), 'utf8');
 
-/** What boot.js sets on <html> for a visitor with these settings. */
-function boot({ languages = [], search = '', saved = {}, storageThrows = false }) {
+/**
+ * What boot.js sets on <html> for a visitor with these settings. `pathname`
+ * with `routing` is a page of the published site, B/ being /wassa22/.
+ */
+function boot({ languages = [], search = '', saved = {}, storageThrows = false, routing = false, pathname = '/wassa22/' }) {
   const attrs = {};
   const root = {
+    getAttribute: (k) => (k === 'data-routing' && routing ? 'path' : null),
     setAttribute: (k, v) => {
       attrs[k] = v;
     },
@@ -35,7 +40,8 @@ function boot({ languages = [], search = '', saved = {}, storageThrows = false }
   };
   const window = { navigator: { languages, language: languages[0] }, addEventListener() {} };
   Object.defineProperty(window, 'localStorage', { get: () => (storageThrows ? (() => { throw new Error('SecurityError'); })() : localStorage) });
-  vm.runInNewContext(BOOT, { window, document: { documentElement: root }, location: { search }, navigator: window.navigator });
+  const document = { documentElement: root, currentScript: { src: 'https://example.test/wassa22/assets/js/boot.js' } };
+  vm.runInNewContext(BOOT, { window, document, location: { search, pathname }, navigator: window.navigator });
   return attrs;
 }
 
@@ -115,6 +121,25 @@ test('?lang= wins, takes regional tags, and ignores nonsense', () => {
   assert.deepEqual([blocked.lang, blocked.dir], ['ar', 'rtl']);
   assert.equal(boot({ languages: ['en'], saved: { 'benri:theme': 'dark' } })['data-theme'], 'dark');
   assert.equal(boot({ languages: ['en'], saved: { 'benri:theme': 'blue' } })['data-theme'], undefined);
+});
+
+test('on the published site the address names the language, and boot.js reads it as address.js does', () => {
+  const B = 'https://example.test/wassa22/';
+  const paths = ['', 'index.html', 'ja/', 'ja', 'ja/index.html', 'ja/timer/', 'ja/nope/', 'ar/timer/index.html', 'hi/timer/extra/', 'zh/qr-code/', 'xx/', 'JA/', '%6Aa/', '%E0%A4%A/', '__proto__/', 'constructor/timer/', 'index.html/ja/'];
+  for (const p of paths) {
+    const named = readAddress(B + p, B).lang;
+    const expected = named || 'fr'; // none in the address: the browser's, as before
+    const attrs = boot({ languages: ['fr'], routing: true, pathname: `/wassa22/${p}` });
+    assert.equal(attrs.lang, expected === 'zh' ? 'zh-Hans' : expected, p);
+    assert.equal(attrs.dir, expected === 'ar' ? 'rtl' : 'ltr', p);
+  }
+  assert.equal(readAddress(`${B}ja/nope/`, B).lang, 'ja', 'a page that does not exist is still in its language');
+  // The address wins over ?lang=, a saved choice and the browser…
+  assert.equal(boot({ languages: ['fr'], search: '?lang=de', saved: { 'benri:lang': 'ko' }, routing: true, pathname: '/wassa22/ja/timer/' }).lang, 'ja');
+  // …and without the mark (the repository, served as it is) a path names nothing.
+  assert.equal(boot({ languages: ['fr'], routing: false, pathname: '/wassa22/ja/timer/' }).lang, 'fr');
+  // A page outside the site's folder names nothing either.
+  assert.equal(boot({ languages: ['fr'], routing: true, pathname: '/elsewhere/ja/' }).lang, 'fr');
 });
 
 test('the right direction is set before the body exists, even with storage blocked', async () => {

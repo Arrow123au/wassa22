@@ -1,8 +1,8 @@
 # Publishes the site to GitHub Pages whenever main changes.
 # One-time setup, in this order: make main the default branch (Settings → General),
 # then Settings → Pages → Build and deployment → Source: "GitHub Actions".
-# tests/shell-deploy.test.mjs runs the two shell steps below on a copy of the
-# repository, so a change here can be tried locally with `npm test`.
+# tests/shell-deploy.test.mjs runs the build and check steps below on a copy
+# of the repository, so a change here can be tried locally with `npm test`.
 name: Deploy to GitHub Pages
 
 on:
@@ -29,33 +29,24 @@ jobs:
       - uses: actions/checkout@v6
       - id: pages
         uses: actions/configure-pages@v6
-      - name: Collect the files that make up the site
-        run: |
-          # Only what the site serves: no tests, docs or workflow files. cp
-          # stops the deploy if any of these is missing. (No .nojekyll: Pages
-          # does not run Jekyll on an uploaded site.)
-          mkdir _site
-          cp -r index.html manifest.webmanifest sw.js robots.txt assets locales tools _site/
-      - name: Write the site's address into its links
-        run: |
-          # Language versions (hreflang) and link previews (og:url, og:image)
-          # need full addresses; index.html has "./…" so it works anywhere.
-          case "$BASE_URL" in https://*) ;; *) echo "::error::GitHub Pages gave no site address"; exit 1 ;; esac
-          sed -i "s#\(href\|content\)=\"\./#\1=\"$BASE_URL/#g" _site/index.html
-          grep -q "hreflang=\"en\" href=\"$BASE_URL/?lang=en\"" _site/index.html || { echo "::error file=index.html::could not write the address into index.html"; exit 1; }
-          if grep -q '="\./' _site/index.html; then echo "::error file=index.html::a relative address is left"; exit 1; fi
+      # Copies only what the site serves (no tests, docs or workflow files),
+      # writes a page with the site's full address for every language and
+      # tool, 404.html, sitemap.xml and robots.txt, and stamps sw.js with a
+      # hash of it all. Stops the deploy on anything missing or inconsistent,
+      # including no address from Pages. (No .nojekyll: Pages does not run
+      # Jekyll on an uploaded site.)
+      - name: Build the site
+        run: node scripts/build-site.mjs --base-url "$BASE_URL" --out _site
         env:
           BASE_URL: ${{ steps.pages.outputs.base_url }}
-      - name: Name this version after its contents
+      - name: Check the built site before publishing it
         run: |
-          # A returning visitor's browser installs a new offline copy only when
-          # sw.js changes, so it carries a hash of everything published.
-          version=$(cd _site && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
-          sed -i "s/^const VERSION = 'dev';$/const VERSION = '$version';/" _site/sw.js
-          grep -q "^const VERSION = '$version';$" _site/sw.js || { echo "::error file=sw.js::could not write the version into sw.js"; exit 1; }
-          echo "Version $version"
-      - name: Check that the offline copy names every file, and every file exists
-        run: SITE_DIR=_site node --test tests/sw.test.mjs
+          # The offline copy names every file and every file exists; every page
+          # has its languages, addresses and titles; the sitemap is complete.
+          SITE_DIR=_site node --test tests/sw.test.mjs
+          SITE_DIR=_site SITE_URL="$BASE_URL" node --test tests/site.test.mjs
+        env:
+          BASE_URL: ${{ steps.pages.outputs.base_url }}
       - uses: actions/upload-pages-artifact@v5
         with:
           path: _site

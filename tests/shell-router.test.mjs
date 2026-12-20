@@ -3,8 +3,51 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { open } from './helpers.mjs';
 import { TOOL_IDS } from '../assets/js/config.js';
+import { readAddress, readHash, pageUrl, alternates } from '../assets/js/address.js';
 
 const h1 = (site) => site.page.locator('#app h1').first().innerText();
+
+test('the published site\'s addresses: what each names, and how they are written', () => {
+  const B = 'https://example.test/wassa22/';
+  const cases = [
+    ['', '', ''],
+    ['index.html', '', ''],
+    ['?lang=ja#/timer', '', ''], // the query and hash are the app's business, not the path's
+    ['ja/', 'ja', ''],
+    ['ja', 'ja', ''],
+    ['ja/index.html', 'ja', ''],
+    ['ja/timer/', 'ja', 'timer'],
+    ['ja/timer', 'ja', 'timer'],
+    ['ja/timer/index.html', 'ja', 'timer'],
+    ['ja/%74imer/', 'ja', 'timer'],
+    ['zh/qr-code/?x=1', 'zh', 'qr-code'],
+    ['ja/nope/', 'ja', null],
+    ['ja/timer/extra/', 'ja', null],
+    ['ja//', 'ja', null],
+    ['ja/TIMER/', 'ja', null],
+    ['ja/constructor/', 'ja', null],
+    ['ja/%E0%A4%A/', 'ja', null],
+    ['xx/', '', null],
+    ['JA/', '', null],
+    ['__proto__/', '', null],
+    ['%E0%A4%A/', '', null],
+    ['sitemap.xml', '', null],
+    ['assets/js/app.js', '', null],
+  ];
+  for (const [rest, lang, id] of cases) assert.deepEqual(readAddress(B + rest, B), { lang, id }, rest);
+  assert.deepEqual(readAddress('https://example.test/ja/timer/', B), { lang: '', id: null }, 'outside the folder');
+  assert.deepEqual(readAddress('https://other.test/wassa22/ja/', B), { lang: '', id: null }, 'another site');
+  assert.equal(readHash('#/Timer/x?y'), 'timer');
+  assert.equal(readHash('#/'), '');
+  assert.equal(readHash('#/%E0%A4%A'), null);
+  assert.equal(readHash('#app'), undefined);
+  assert.equal(readHash(''), undefined);
+  assert.equal(pageUrl('ko', 'timer', B), `${B}ko/timer/`);
+  assert.equal(pageUrl('ko', '', B), `${B}ko/`);
+  assert.deepEqual(alternates('', B)[0], ['x-default', B]);
+  assert.deepEqual(alternates('timer', B)[0], ['x-default', `${B}en/timer/`]);
+  assert.equal(alternates('timer', B).length, 11);
+});
 
 test('the skip link moves focus to the content without leaving the tool', async () => {
   const site = await open();

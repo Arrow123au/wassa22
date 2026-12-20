@@ -1,9 +1,10 @@
 # How a Benri tool is built
 
-Benri is a static site with **no build step and no dependencies**: plain ES
-modules, served as files. It must work from any sub-path (GitHub Pages serves it
-at `/wassa22/`), offline, on a five-year-old phone, in ten languages including
-right-to-left Arabic. Read this page and the reference tool
+Benri is a static site with **no build step for development and no
+dependencies**: plain ES modules, served as files. It must work from any
+sub-path (GitHub Pages serves it at `/wassa22/`) and at any depth below it (see
+*Addresses* below), offline, on a five-year-old phone, in ten languages
+including right-to-left Arabic. Read this page and the reference tool
 (`tools/text-counter/`) before writing a tool.
 
 ## Files
@@ -231,6 +232,11 @@ export default {
   `keywords` (comma-separated words people would search for, in that language)
   are required. All ten languages must have exactly the same keys and the same
   `{placeholders}`.
+- `name` and `description` are also what search results and link previews show:
+  the published page of the tool in each language gets them as its title
+  (`<name> — Benri`) and description. `scripts/build-site.mjs` imports
+  `strings.js` in Node to write them, so the file stays plain data (no DOM, no
+  imports of browser-only code) and the build fails if one is missing.
 - `zh` is Simplified Chinese, `pt` is Brazilian Portuguese, `es` is neutral
   Spanish, `ar` is Modern Standard Arabic, `hi` is everyday Hindi in Devanagari
   (common English loanwords like टूल, कॉपी are natural).
@@ -268,6 +274,56 @@ it at that address so that every file comes from the new version together.
 Anything worth keeping must therefore be in `ctx.store` (or picked up again by
 `resume`), never only in memory.
 
+## Addresses
+
+The site has two kinds of address, and a tool works the same under both.
+
+| | home | a tool |
+|---|---|---|
+| development (`node tests/serve.mjs`, the repository as it is) | `B/` or `B/?lang=ja` | `B/#/timer`, `B/?lang=ja#/timer` |
+| published (`scripts/build-site.mjs` writes `_site/`) | `B/ja/` | `B/ja/timer/` |
+
+`B` is wherever the site is served (`https://<user>.github.io/<repo>`). The
+published copy has a real page for every tool in every language, each with its
+own title, description and links to its other languages, and a `404.html`; the
+old `#/` and `?lang=` addresses still open and are replaced by the new form.
+Every page is the same app, so a tool never knows which page it was opened
+from. What this means for a tool:
+
+- **Relative addresses resolve to the site folder, not to the page.** Every
+  published page has `<base href="B/">`, so `fetch('locales/x.json')` or
+  `h('a', { href: 'tools/qr-code/' })` points at the same file from
+  `B/ja/timer/` as from `B/`. For the tool's own files use
+  `new URL('./file', import.meta.url)` (as in *Styling*). Never build an
+  address from `location.href` or `location.pathname`: on a published page
+  they are two folders deeper.
+- **Links to another tool are written `#/<id>`** (`h('a', { href:
+  '#/timer' })`, as the timer's alarm bar does). The shell opens them in place
+  in both kinds of address, and on a published page then shows `B/<lang>/<id>/`.
+  A link to an anchor in the page (`#results`) also stays on the page. Do not
+  write `ja/timer/` yourself: development has no such page.
+- **Changing page.** The shell fires `hashchange` on `window` after every move
+  to another page, also when the address changed without a `#` (a published
+  link, back, forward). A tool that reacts to the page changing (the timer
+  puts the time left in front of the title) listens for that, and reads
+  nothing from the event but the fact that it happened.
+- **Changing language.** While a tool's cleanup runs because the language
+  changed, `location.hash` is `#/<id>` in both kinds of address (on a
+  published page only for that moment), so a tool that keeps what was typed
+  through a language change and forgets it when the person leaves can tell
+  the two apart by checking that `location.hash` still names it as `#/<id>`
+  (`tools/text-counter/` does).
+
+To see a tool at its published addresses, build and serve the copy (the
+`--base-url` is exactly the address you will open — the pages load every file
+from it, so `localhost` will not do for `127.0.0.1`; delete `_site/` before
+building again):
+
+```bash
+node scripts/build-site.mjs --base-url http://127.0.0.1:4173 --out _site
+node tests/serve.mjs --root _site      # then open http://127.0.0.1:4173/ar/<id>/
+```
+
 ## Tests
 
 `tests/<id>.test.mjs` uses Node's built-in runner and Playwright (already
@@ -304,4 +360,18 @@ deliberately unticks the box again (a refused permission) — use `click()` ther
 `site.stopServer()` takes the server away while the page stays open, for
 testing offline use.
 
-Preview by hand: `node tests/serve.mjs` then open `http://localhost:4173/?lang=ar#/<id>`.
+To test at the published addresses, build a copy and serve it:
+
+```js
+import { open, serveBuilt } from './helpers.mjs';
+
+const built = await serveBuilt();                  // builds into a temporary folder and serves it
+const site = await open({ server: built });        // site.close() leaves the server running
+await site.page.goto(`${built.url}ar/<id>/`);
+// …
+await site.close();
+await built.close();                               // stops the server and deletes the copy
+```
+
+Preview by hand: `node tests/serve.mjs` then open `http://localhost:4173/?lang=ar#/<id>`
+(published addresses: see *Addresses*).

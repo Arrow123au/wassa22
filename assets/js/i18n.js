@@ -1,6 +1,7 @@
 // Language detection, string lookup and locale-aware formatting.
 
 import { LANGS, DEFAULT_LANG } from './config.js';
+import { PATH_MODE, readAddress } from './address.js';
 import core from '../../locales/core.js';
 
 const STORAGE_KEY = 'benri:lang';
@@ -39,6 +40,16 @@ export function pickLanguage(tags) {
   return nearMiss;
 }
 
+// On the published site the address names the language (B/ja/timer/), and
+// that wins over everything else; only the front door, B/, picks one.
+function fromPath() {
+  try {
+    return PATH_MODE ? readAddress(location.href).lang || null : null;
+  } catch {
+    return null;
+  }
+}
+
 function fromQuery() {
   try {
     const q = new URLSearchParams(location.search).get('lang');
@@ -65,7 +76,12 @@ function fromBrowser() {
   }
 }
 
-let current = fromQuery() || fromStorage() || fromBrowser() || DEFAULT_LANG;
+/** The language for an address that names none: ?lang=, then the saved choice, then the browser's. */
+export function detectLang() {
+  return fromQuery() || fromStorage() || fromBrowser() || DEFAULT_LANG;
+}
+
+let current = fromPath() || detectLang();
 const listeners = new Set();
 
 export function getLang() {
@@ -97,6 +113,19 @@ export function setLang(code) {
   }
   applyDocumentLang();
   listeners.forEach((fn) => fn(code));
+}
+
+/**
+ * Shows the site in a language without taking it as the person's choice:
+ * for going back to a page whose address names another language. Nothing is
+ * saved and the listeners are not called; the caller draws the page again.
+ * Returns true if the language changed.
+ */
+export function useLang(code) {
+  if (!byCode.has(code) || code === current) return false;
+  current = code;
+  applyDocumentLang();
+  return true;
 }
 
 export function onLangChange(fn) {

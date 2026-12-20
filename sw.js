@@ -15,10 +15,18 @@
 // Unstamped ('dev', a host that serves the repository as it is) the network
 // is asked first and the cache is only the offline copy, so such a host
 // still delivers every change.
+//
+// The published site also gives every page in every language an address of
+// its own (B/ja/, B/ja/timer/; see scripts/build-site.mjs). Those pages are
+// for search engines and link previews and are not saved: offline, each of
+// them opens from the one saved index.html, whose <base href> makes its
+// relative addresses work at any depth, and the app reads the address.
 
 const VERSION = 'dev';
 const CACHE = `benri-${VERSION}`;
 const STAMPED = VERSION !== 'dev';
+
+const LANG_CODES = ['en', 'ja', 'zh', 'es', 'fr', 'de', 'pt', 'ko', 'ar', 'hi'];
 
 const TOOL_IDS = [
   'unit-converter',
@@ -40,6 +48,7 @@ const CORE = [
   'assets/css/base.css',
   'assets/js/boot.js',
   'assets/js/app.js',
+  'assets/js/address.js',
   'assets/js/config.js',
   'assets/js/i18n.js',
   'assets/js/registry.js',
@@ -61,6 +70,18 @@ const CORE = [
 // The page itself, whatever its query (?lang=ja): the site's folder.
 const HOME = new URL('./', self.location).href;
 const SAVED = new Set(CORE.map((path) => new URL(path, self.location).href));
+
+/**
+ * B/<lang>/ or B/<lang>/<tool>/ (also without the last slash, or with
+ * index.html): a page of the published site. Any other address in the
+ * folder (B/xx/, B/ja/nope/) is left to the network, which answers 404.html.
+ */
+function isPage(url) {
+  const folder = new URL(HOME).pathname;
+  if (!url.pathname.startsWith(folder)) return false;
+  const parts = url.pathname.slice(folder.length).replace(/(^|\/)index\.html$/, '$1').replace(/\/$/, '').split('/');
+  return LANG_CODES.includes(parts[0]) && (parts.length === 1 || (parts.length === 2 && TOOL_IDS.includes(parts[1])));
+}
 
 /**
  * A response read to the end, safe to keep and to answer a navigation with
@@ -125,6 +146,9 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   let key = null;
   if (req.mode === 'navigate' && (url.href.split(/[?#]/)[0] === HOME || url.pathname === new URL('index.html', HOME).pathname)) key = HOME;
+  // Only once published: served as it is, the repository has no such pages,
+  // and its index.html (no <base href>) would not work at their depth.
+  else if (req.mode === 'navigate' && STAMPED && isPage(url)) key = HOME;
   else if (!url.search && SAVED.has(url.href.split('#')[0])) key = url.href.split('#')[0];
   // Anything else (another query string, a file the site does not use) goes
   // to the network untouched and is never stored, so the cache cannot grow.

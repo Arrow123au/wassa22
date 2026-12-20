@@ -91,10 +91,16 @@ test('a published copy carries a version, so returning visitors get it', { skip:
 });
 
 test('a published copy holds only what the site uses', { skip: !process.env.SITE_DIR }, async () => {
+  const { LANGS, TOOL_IDS } = await import('../assets/js/config.js');
   const used = new Set(await precachedUrls());
+  // The page of each language and tool (for search engines and link
+  // previews, not saved: offline they open from the saved index.html), and
+  // what search engines read.
+  for (const { code } of LANGS) for (const id of ['', ...TOOL_IDS]) used.add(id ? `${code}/${id}/index.html` : `${code}/index.html`);
+  for (const file of ['404.html', 'sitemap.xml', 'robots.txt', 'sw.js']) used.add(file);
   const extra = walk(ROOT)
     .map((file) => path.relative(ROOT, file).split(path.sep).join('/'))
-    .filter((file) => !used.has(file) && file !== 'sw.js' && file !== 'robots.txt' && !file.startsWith('assets/icons/') && !/(^|\/)LICENSE$/.test(file));
+    .filter((file) => !used.has(file) && !file.startsWith('assets/icons/') && !/(^|\/)LICENSE$/.test(file));
   assert.deepEqual(extra, [], 'these would be published but the site does not use them');
 });
 
@@ -103,4 +109,63 @@ test('the tool list in sw.js matches the site config', async () => {
   const urls = await precachedUrls();
   const ids = urls.filter((u) => /^tools\/[^/]+\/tool\.js$/.test(u)).map((u) => u.split('/')[1]);
   assert.deepEqual([...ids].sort(), [...TOOL_IDS].sort());
+});
+
+test('the language list in sw.js matches the site config', async () => {
+  const { LANGS } = await import('../assets/js/config.js');
+  const source = fs.readFileSync(path.join(ROOT, 'sw.js'), 'utf8');
+  const list = /const LANG_CODES = \[([^\]]*)\]/.exec(source);
+  assert.ok(list, 'sw.js has no LANG_CODES');
+  assert.deepEqual([...list[1].matchAll(/'([^']+)'/g)].map((m) => m[1]), LANGS.map((l) => l.code));
+});
+
+/**
+ * Which requests sw.js answers, and from what: 'saved <key>' from the cache,
+ * 'network' when it fetches, null when it leaves the request to the browser.
+ */
+async function answers({ stamped }) {
+  let source = fs.readFileSync(path.join(ROOT, 'sw.js'), 'utf8');
+  if (stamped) source = source.replace("const VERSION = 'dev';", "const VERSION = '0123456789abcdef';");
+  else assert.match(source, /^const VERSION = 'dev';$/m);
+  const handlers = {};
+  const context = vm.createContext({
+    URL,
+    Response,
+    Request,
+    self: { addEventListener: (type, fn) => (handlers[type] = fn), location: new URL('https://example.test/wassa22/sw.js'), registration: {} },
+    caches: { open: async () => ({ match: async (key) => new Response(`saved ${key}`), put: async () => {} }), has: async () => true, keys: async () => [], delete: async () => true },
+    fetch: async () => {
+      throw new TypeError('offline');
+    },
+  });
+  vm.runInContext(source, context);
+  return async (url, { mode = 'navigate', method = 'GET' } = {}) => {
+    let answer = null;
+    handlers.fetch({ request: { url, mode, method }, respondWith: (p) => (answer = p) });
+    return answer && (await (await answer).text());
+  };
+}
+
+test('published, every page of every language opens from the one saved page; anything else is left alone', async () => {
+  const B = 'https://example.test/wassa22/';
+  const ask = await answers({ stamped: true });
+  for (const page of ['', '?lang=ja', 'index.html', 'index.html?lang=ko', 'ja/', 'ja', 'ja/index.html', 'ja/timer/', 'ja/timer', 'ja/timer/index.html', 'ar/qr-code/?ref=x', 'zh/encoder/#top']) {
+    assert.equal(await ask(B + page), `saved ${B}`, page);
+  }
+  // Not a page of the site: the network answers (404.html from GitHub Pages).
+  for (const other of ['xx/', 'JA/', 'ja/nope/', 'ja/timer/extra/', 'ja//', 'sitemap.xml', '404.html', 'tools/', 'assets/js/']) {
+    assert.equal(await ask(B + other), null, other);
+  }
+  assert.equal(await ask('https://example.test/ja/timer/'), null, 'outside the site');
+  assert.equal(await ask('https://other.test/wassa22/ja/timer/'), null, 'another site');
+  assert.equal(await ask(`${B}ja/timer/`, { method: 'POST' }), null);
+  assert.equal(await ask(`${B}ja/timer/`, { mode: 'cors' }), null, 'only a page load is a page');
+  assert.equal(await ask(`${B}assets/js/app.js`, { mode: 'no-cors' }), `saved ${B}assets/js/app.js`);
+});
+
+test('served from the repository (unstamped), the path addresses do not exist and are left alone', { skip: Boolean(process.env.SITE_DIR) }, async () => {
+  const B = 'https://example.test/wassa22/';
+  const ask = await answers({ stamped: false });
+  assert.equal(await ask(B), `saved ${B}`, 'offline, the front page still opens');
+  for (const page of ['ja/', 'ja/timer/', 'ja/timer']) assert.equal(await ask(B + page), null, page);
 });

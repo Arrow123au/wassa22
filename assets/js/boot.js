@@ -39,12 +39,34 @@
   var theme = read('benri:theme');
   if (theme === 'light' || theme === 'dark') root.setAttribute('data-theme', theme);
 
-  var pick = null;
-  try {
-    var q = /[?&]lang=([^&#]*)/.exec(location.search);
-    var fromQuery = q && match(decodeURIComponent(q[1].replace(/\+/g, ' ')).replace(/^\s+|\s+$/g, ''));
-    if (fromQuery) pick = fromQuery.code;
-  } catch (e) {}
+  // On the published site (<html data-routing="path">) the address names the
+  // language, B/ja/timer/, and it wins over everything else. The same rule
+  // as readAddress() in address.js; B, the site's folder, is where this
+  // script is.
+  function fromPath() {
+    try {
+      if (root.getAttribute('data-routing') !== 'path') return null;
+      var src = document.currentScript && document.currentScript.src;
+      var at = src ? src.search(/assets\/js\/boot\.js(?:[?#]|$)/) : -1;
+      if (at < 0) return null;
+      var folder = src.slice(0, at).replace(/^[a-z][a-z0-9+.\-]*:\/\/[^\/]*/i, '');
+      var path = location.pathname;
+      if (path.indexOf(folder) !== 0) return null;
+      var first = decodeURIComponent(path.slice(folder.length).split('/')[0]);
+      return SUPPORTED.indexOf(first) !== -1 ? first : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  var pick = fromPath();
+  if (!pick) {
+    try {
+      var q = /[?&]lang=([^&#]*)/.exec(location.search);
+      var fromQuery = q && match(decodeURIComponent(q[1].replace(/\+/g, ' ')).replace(/^\s+|\s+$/g, ''));
+      if (fromQuery) pick = fromQuery.code;
+    } catch (e) {}
+  }
   if (!pick) {
     var saved = read('benri:lang');
     if (saved && SUPPORTED.indexOf(saved) !== -1) pick = saved;
