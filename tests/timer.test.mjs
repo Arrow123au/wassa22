@@ -603,11 +603,16 @@ function spies() {
 
 /**
  * Opens the timer. With `clock: true` the page runs on Playwright's fake clock,
- * frozen at 09:00:10: time only moves when the test says so.
+ * frozen at 09:00:10 UTC: time only moves when the test says so. On the real
+ * clock the page is in a time zone where midnight is hours away, because a
+ * time on another day is worded differently ("Ends Mon 12:06 AM", not "Ends
+ * at …"). An `init` entry is a script, or [script, argument].
  */
 async function setup({ clock = false, init = [], ...options } = {}) {
-  const site = await open({ ...options, contextOptions: { timezoneId: 'UTC', ...options.contextOptions } });
-  for (const script of init) await site.context.addInitScript(script);
+  const hour = new Date().getUTCHours();
+  const timezoneId = clock || (hour >= 2 && hour < 22) ? 'UTC' : 'Asia/Tokyo';
+  const site = await open({ ...options, contextOptions: { timezoneId, ...options.contextOptions } });
+  for (const script of init) await site.context.addInitScript(...(Array.isArray(script) ? script : [script]));
   if (clock) await site.page.clock.install({ time: T0 });
   else await site.context.addInitScript(spies);
   if (clock) await site.context.addInitScript(spies);
@@ -1026,7 +1031,8 @@ test('timer: survives a reload — running, paused, and ended while the page was
     assert.equal(await state(page), 'done');
     assert.equal(await tm(page, 'display').innerText(), '00:00');
     assert.equal(await clean(page.locator('#tool-timer .tm-status').first()), 'Time is up');
-    const expected = tidy(new Intl.DateTimeFormat('en', { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' }).format(endedAt));
+    const timeZone = await page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone); // see setup()
+    const expected = tidy(new Intl.DateTimeFormat('en', { hour: 'numeric', minute: '2-digit', timeZone }).format(endedAt));
     assert.equal(await clean(tm(page, 'meta')), `Finished at ${expected}`);
     // Shown, not sounded: nobody is expecting an alarm when they open the page.
     e = await engine(page);
@@ -1380,12 +1386,156 @@ test('sound: on by default, remembered when turned off, and the test button play
   }
 });
 
+// Whether this browser, on this machine, plays sound at all. Headless
+// Chromium has a stand-in loudspeaker, and is always listened to for real.
+// Firefox starts no audio context on a machine without a sound card (it
+// stays "suspended" and resume() never settles), so nothing at all reaches
+// an analyser there.
+const chromiumTests = (process.env.BENRI_BROWSER || 'chromium') === 'chromium';
+let speakerCheck = null;
+function speakerWorks() {
+  speakerCheck ??= (async () => {
+    if (chromiumTests) return true;
+    const site = await open();
+    try {
+      await site.goto();
+      await site.page.evaluate(() => {
+        const wake = () => {
+          window.__probe = new AudioContext();
+          window.__probe.resume();
+        };
+        window.addEventListener('pointerup', wake, { once: true, capture: true });
+      });
+      await site.page.mouse.click(2, 2);
+      const running = () => window.__probe && window.__probe.state === 'running';
+      return await site.page.waitForFunction(running, null, { timeout: 5000 }).then(
+        () => true,
+        () => false,
+      );
+    } finally {
+      await site.close();
+    }
+  })();
+  return speakerCheck;
+}
+
 // Listens to what actually reaches the loudspeaker: an analyser is tapped in
 // wherever the tool connects something to the audio output, and the page
 // itself notes, every 10 ms, how loud it is and which pitch is strongest.
-function audioTap() {
+//
+// With { speaker: false } (see speakerWorks()) the browser plays nothing, so
+// the tap plays it itself: it follows each buffer the tool starts and stops
+// on its way to the audio output, at the gain set there and only while the
+// tool has its audio context awake, and listens to that in the same way.
+//
+// With { steady: true } (every engine but Chromium) a pitch is named only once
+// two fresh readings agree; a reading that finds the very window it read
+// before is skipped. Now and then a window that holds the edges of two notes
+// names a pitch in between: Firefox with a sound card does so from the second
+// round on (18 between 16 and 19, in a fifth to a third of the rounds), WebKit
+// once in some twenty rounds. Chromium does so only late in a long ring, past
+// anything these tests listen to, so its ear stays as it was. Any sound stays
+// in the 2048-sample window for four readings or more, so even a short one is
+// still named.
+function audioTap({ speaker = true, steady = false } = {}) {
   const connect = AudioNode.prototype.connect;
   const every = window.setInterval.bind(window); // the real one, not the counting stand-in
+  if (!speaker) {
+    // notes: the pitches heard, in order, as semitones above A4 (440 Hz).
+    // clock: seconds of sound the output has played (here: time itself).
+    const ear = { notes: [], loudest: 0, peak: 0, clock: 0 };
+    window.__ear = ear;
+    const routes = new Map(); // node -> the node it plays into
+    const outputs = new Set(); // nodes connected to the audio output
+    const awake = new WeakMap(); // context -> resumed (true) or suspended (false) by the tool
+    const sounds = new Set(); // { node, buffer, loop, from, until }, in performance.now() milliseconds
+    const at = (node, when) => performance.now() + Math.max(0, (when || 0) - node.context.currentTime) * 1000;
+    AudioNode.prototype.connect = function followed(target, ...rest) {
+      if (target instanceof AudioDestinationNode) outputs.add(this);
+      else if (target instanceof AudioNode) routes.set(this, target);
+      return connect.call(this, target, ...rest);
+    };
+    const disconnect = AudioNode.prototype.disconnect;
+    AudioNode.prototype.disconnect = function unfollowed(target, ...rest) {
+      if (!(target instanceof AudioNode) || target instanceof AudioDestinationNode) outputs.delete(this);
+      if (!(target instanceof AudioNode) || routes.get(this) === target) routes.delete(this);
+      return disconnect.call(this, ...(target === undefined ? [] : [target, ...rest]));
+    };
+    const { start, stop } = AudioBufferSourceNode.prototype;
+    AudioBufferSourceNode.prototype.start = function started(when, ...rest) {
+      sounds.add({ node: this, buffer: this.buffer, loop: this.loop, from: at(this, when), until: Infinity });
+      return start.call(this, when, ...rest);
+    };
+    AudioBufferSourceNode.prototype.stop = function stopped(when, ...rest) {
+      for (const sound of sounds) if (sound.node === this) sound.until = Math.min(sound.until, at(this, when));
+      return stop.call(this, when, ...rest);
+    };
+    const { resume, suspend } = AudioContext.prototype;
+    AudioContext.prototype.resume = function resumed(...args) {
+      awake.set(this, true);
+      return resume.apply(this, args);
+    };
+    AudioContext.prototype.suspend = function suspended(...args) {
+      awake.set(this, false);
+      return suspend.apply(this, args);
+    };
+    every(() => {
+      // The last 2048 samples that would have reached the loudspeaker.
+      const now = performance.now();
+      ear.clock = now / 1000;
+      const wave = new Float32Array(2048);
+      let rate = 44100;
+      for (const sound of sounds) {
+        if (now - sound.until > 1000) {
+          sounds.delete(sound);
+          continue;
+        }
+        const into = routes.get(sound.node);
+        if (!sound.buffer || !outputs.has(into) || !awake.get(sound.node.context)) continue;
+        const gain = into instanceof GainNode ? into.gain.value : 1;
+        const data = sound.buffer.getChannelData(0);
+        rate = sound.buffer.sampleRate;
+        for (let i = 0; i < wave.length; i += 1) {
+          const t = now - ((wave.length - 1 - i) * 1000) / rate;
+          if (t < sound.from || t >= sound.until) continue;
+          let k = Math.floor(((t - sound.from) * rate) / 1000);
+          if (sound.loop) k %= data.length;
+          if (k < data.length) wave[i] += gain * data[k];
+        }
+      }
+      let peak = 0;
+      for (const v of wave) peak = Math.max(peak, Math.abs(v));
+      ear.peak = peak;
+      ear.loudest = Math.max(ear.loudest, peak);
+      if (peak <= 0.05) return;
+      // The strongest pitch, semitone by semitone (Goertzel, Hann window).
+      // A sliver of a note at the edge of the window has no pitch to speak
+      // of: one is named only when the sound fills a good part of it.
+      const hann = (i) => 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (wave.length - 1));
+      let energy = 0;
+      for (let i = 0; i < wave.length; i += 1) energy += (wave[i] * hann(i)) ** 2;
+      if (energy < 0.1 * ((peak * peak) / 2) * (0.375 * wave.length)) return;
+      let note = 0;
+      let strongest = -1;
+      for (let semitone = -24; semitone <= 48; semitone += 1) {
+        const coeff = 2 * Math.cos((2 * Math.PI * 440 * 2 ** (semitone / 12)) / rate);
+        let s1 = 0;
+        let s2 = 0;
+        for (let i = 0; i < wave.length; i += 1) {
+          const s0 = wave[i] * hann(i) + coeff * s1 - s2;
+          s2 = s1;
+          s1 = s0;
+        }
+        const power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+        if (power > strongest) {
+          strongest = power;
+          note = semitone;
+        }
+      }
+      if (ear.notes[ear.notes.length - 1] !== note) ear.notes.push(note);
+    }, 10);
+    return;
+  }
   let analyser = null;
   AudioNode.prototype.connect = function tapped(target, ...rest) {
     if (target instanceof AudioDestinationNode && !analyser) {
@@ -1397,9 +1547,13 @@ function audioTap() {
     return connect.call(this, target, ...rest);
   };
   // notes: the pitches heard, in order, as semitones above A4 (440 Hz).
-  const ear = { notes: [], loudest: 0, peak: 0 };
+  // clock: seconds of sound the output has played (the context's own clock).
+  const ear = { notes: [], loudest: 0, peak: 0, clock: 0 };
   window.__ear = ear;
+  let before = null; // steady: the window read last time
+  let candidate = null; // steady: a pitch read once, waiting for a second fresh reading
   every(() => {
+    ear.clock = analyser ? analyser.context.currentTime : 0;
     // A suspended audio context plays nothing (and its analyser stands still).
     if (!analyser || analyser.context.state !== 'running') {
       ear.peak = 0;
@@ -1411,21 +1565,37 @@ function audioTap() {
     for (const v of wave) peak = Math.max(peak, Math.abs(v));
     ear.peak = peak;
     ear.loudest = Math.max(ear.loudest, peak);
+    if (steady) {
+      const unchanged = before !== null && wave.every((v, i) => v === before[i]);
+      before = wave;
+      if (unchanged) return;
+      if (peak <= 0.05) candidate = null;
+    }
     if (peak <= 0.05) return;
     const bins = new Float32Array(analyser.frequencyBinCount);
     analyser.getFloatFrequencyData(bins);
     let best = 0;
     for (let i = 1; i < bins.length; i += 1) if (bins[i] > bins[best]) best = i;
     const note = Math.round(12 * Math.log2((best * analyser.context.sampleRate) / analyser.fftSize / 440));
+    if (steady && note !== candidate) {
+      candidate = note;
+      return;
+    }
     if (ear.notes[ear.notes.length - 1] !== note) ear.notes.push(note);
   }, 10);
 }
 
 test('the alarm really sounds: the three notes reach the output, repeat, and stop with the button', async () => {
-  const site = await setup({ init: [audioTap] });
+  const site = await setup({ init: [[audioTap, { speaker: await speakerWorks(), steady: !chromiumTests }]] });
   const { page } = site;
-  const listen = async (ms) => {
-    await page.evaluate(() => Object.assign(window.__ear, { notes: [], loudest: 0 }));
+  // With { playing: true } the time is counted from when the output's clock
+  // moves. Chromium and WebKit start their output at once; Firefox opens its
+  // own only when a page first plays, and on a busy machine with a sound card
+  // the first sound comes out 1-2 s after the click, while the context
+  // already says "running". Nothing is missed: the ear is cleared first.
+  const listen = async (ms, { playing = false } = {}) => {
+    const clock = await page.evaluate(() => Object.assign(window.__ear, { notes: [], loudest: 0 }).clock);
+    if (playing) await page.waitForFunction((from) => window.__ear.clock > from, clock, { timeout: 10000 });
     await page.waitForTimeout(ms);
     return page.evaluate(() => ({ notes: window.__ear.notes, loudest: window.__ear.loudest }));
   };
@@ -1433,7 +1603,7 @@ test('the alarm really sounds: the three notes reach the output, repeat, and sto
   try {
     // "Test sound" plays one round: A5, C sharp 6, E6 — an octave above concert A, then a major third, then a fifth.
     await tm(page, 'test-sound').click();
-    const once = await listen(1800);
+    const once = await listen(1800, { playing: true });
     assert.deepEqual(once.notes, [12, 16, 19]);
     // Volume 70 on a squared scale is a gain of 0.49; the notes peak below full scale, so nothing clips.
     assert.ok(once.loudest > 0.2 && once.loudest < 0.49, `peak ${once.loudest}`);
@@ -1444,7 +1614,7 @@ test('the alarm really sounds: the three notes reach the output, repeat, and sto
     // Quieter when the volume is turned down.
     await tm(page, 'volume').fill('30');
     await tm(page, 'test-sound').click();
-    const soft = await listen(1000);
+    const soft = await listen(1000, { playing: true });
     assert.ok(soft.loudest > 0.02 && soft.loudest < 0.09, `peak ${soft.loudest} at volume 30`); // gain 0.09
     await quiet();
 
@@ -1559,11 +1729,18 @@ test('notifications: a refusal is explained and the box stays off; no support me
     await denied.close();
   }
 
-  // The real thing in this browser: permission is already "denied" (headless).
+  // The real thing in this browser. Headless Chromium has notifications
+  // refused from the start, and so has Firefox as helpers.mjs starts it (by
+  // itself it would open a question nobody can answer headless; the box
+  // waiting for that answer is checked with heldNotifications() below).
+  // Headless WebKit starts undecided ("default") and refuses when asked.
   const real = await setup();
   try {
     const { page } = real;
-    assert.equal(await page.evaluate(() => Notification.permission), 'denied');
+    const browserName = real.browser.browserType().name();
+    const before = await page.evaluate(() => Notification.permission);
+    if (browserName === 'webkit') assert.ok(['default', 'denied'].includes(before), before);
+    else assert.equal(before, 'denied');
     await tm(page, 'notify').click();
     await page.waitForFunction(() => !document.querySelector('[data-tm="notify"]').checked);
     assert.match(await clean(tm(page, 'alarm')), /Notifications are blocked for this site\./);
@@ -1600,6 +1777,72 @@ test('notifications: a refusal is explained and the box stays off; no support me
     assert.deepEqual(none.errors, []);
   } finally {
     await none.close();
+  }
+});
+
+// A stand-in for the Notification API whose question stays open until the
+// test answers it with window.__answer('granted' | 'denied').
+function heldNotifications() {
+  window.__asked = 0;
+  class FakeNotification {
+    static requestPermission() {
+      window.__asked += 1;
+      return new Promise((resolve) => {
+        window.__answer = (answer) => {
+          FakeNotification.permission = answer;
+          resolve(answer);
+        };
+      });
+    }
+  }
+  FakeNotification.permission = 'default';
+  window.Notification = FakeNotification;
+}
+
+test('notifications: while the browser asks the box waits; the answer gives the focus back and reaches a box rebuilt meanwhile', async () => {
+  const site = await setup({ init: [heldNotifications] });
+  const { page } = site;
+  const notifyBox = () => page.evaluate(() => {
+    const box = document.querySelector('[data-tm="notify"]');
+    return { checked: box.checked, disabled: box.disabled, focused: document.activeElement === box };
+  });
+  try {
+    // Ticked from the keyboard: switched off (but ticked) while the browser asks.
+    await tm(page, 'notify').focus();
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => window.__asked === 1);
+    const waiting = await notifyBox();
+    assert.equal(waiting.disabled, true);
+    assert.equal(waiting.checked, true);
+    // Nothing is saved as on, and nothing explained, before the answer.
+    assert.notEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('benri:timer:settings') || '{}').notify), true);
+    assert.equal(await tm(page, 'notify').getAttribute('aria-describedby'), null);
+    // Refused: the box is unticked and switched on again, and has the keyboard
+    // focus once more (switching it off had sent it to the page), so a screen
+    // reader reads the explanation with it.
+    await page.evaluate(() => window.__answer('denied'));
+    await page.waitForFunction(() => !document.querySelector('[data-tm="notify"]').disabled);
+    assert.deepEqual(await notifyBox(), { checked: false, disabled: false, focused: true });
+    const noteId = await tm(page, 'notify').getAttribute('aria-describedby');
+    assert.equal(await clean(page.locator(`#${noteId}`)), 'Notifications are blocked for this site. Allow them in your browser settings, then tick this box again.');
+
+    // Asked again, and the language is switched before the answer comes: the
+    // new box shows the answer, and it is saved.
+    await page.evaluate(() => {
+      Notification.permission = 'default';
+    });
+    await tm(page, 'notify').click();
+    await page.waitForFunction(() => window.__asked === 2);
+    await page.selectOption('#lang-select', 'ja');
+    await page.waitForFunction(() => document.documentElement.lang === 'ja');
+    await page.waitForSelector('#tool-timer [data-tm="notify"]');
+    assert.deepEqual(await notifyBox(), { checked: false, disabled: false, focused: false });
+    await page.evaluate(() => window.__answer('granted'));
+    await page.waitForFunction(() => document.querySelector('[data-tm="notify"]').checked);
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('benri:timer:settings')).notify), true);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
   }
 });
 
@@ -2062,7 +2305,8 @@ test('Arabic: right-to-left layout, the alarm bar on another page, clock times i
     await tm(page, 'go').click();
     assert.match(await clean(tm(page, 'meta')), /^ينتهي في \d{1,2}:\d{2} [صم]$/);
     // The time is wrapped in isolates, so the digits cannot be reordered by the Arabic around them.
-    assert.match(await tm(page, 'meta').innerText(), /\u2068\d{1,2}:\d{2}\s[صم]\u2069/);
+    // (Read from the DOM text: Firefox's innerText leaves out invisible direction marks.)
+    assert.match(await tm(page, 'meta').textContent(), /\u2068\d{1,2}:\d{2}\s[صم]\u2069/);
     await hop(page, 'unit-converter', '#tool-unit-converter > *');
     const banner = page.locator('.tm-banner');
     await banner.waitFor({ timeout: 10000 });
@@ -2193,8 +2437,9 @@ test('a finished timer found again days or weeks later says which day it ended',
       await reloadWith(finished(T0 - ago));
       assert.equal(await clean(tm(page, 'meta')), wanted);
     }
-    // Still in one piece inside a right-to-left sentence.
-    assert.match(await tm(page, 'meta').innerText(), /\u2068Jan 25, 2025, 9:00\sAM\u2069/);
+    // Still in one piece inside a right-to-left sentence. (The DOM text, as
+    // Firefox's innerText leaves out invisible direction marks.)
+    assert.match(await tm(page, 'meta').textContent(), /\u2068Jan 25, 2025, 9:00\sAM\u2069/);
 
     // The wording follows the calendar while the page stays open overnight.
     await reloadWith(finished(T0));
@@ -2766,7 +3011,7 @@ test('after a reload: the key that stops the alarm does not make it sound first;
 });
 
 test('heard at the loudspeaker: silence after Reset, while paused and on load; one alarm per finish across pages', async () => {
-  const site = await setup({ init: [audioTap] });
+  const site = await setup({ init: [[audioTap, { speaker: await speakerWorks(), steady: !chromiumTests }]] });
   const { page } = site;
   const fresh = () => page.evaluate(() => Object.assign(window.__ear, { notes: [], loudest: 0 }));
   const listen = async (ms) => {

@@ -391,8 +391,11 @@ function knownLocale(tag) {
 
 // The box that holds the price in each money question.
 const MONEY_BOX = { discount: 'price', tip: 'bill', untax: 'gross' };
-// Figures in the grid step down in size rather than break in the middle.
-const FIGURE_SIZES = ['', 'var(--step-1)', 'var(--step-0)'];
+// Figures in the grid step down in size rather than break in the middle. The
+// last step, the size of the label above, is for fonts with wide digits (in
+// Arabic, Firefox on Linux draws "1,419,753.07" a pixel too wide for a
+// 360 px phone at the step before).
+const FIGURE_SIZES = ['', 'var(--step-1)', 'var(--step-0)', 'var(--step--1)'];
 
 export default {
   mount(root, ctx) {

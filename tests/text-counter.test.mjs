@@ -199,6 +199,9 @@ test('without Intl.Segmenter the counts stay close', () => {
   assert.equal(analyze('日本語のテキストです。', 'en', { segmenter: false }).words, 4);
   // Chinese: each character, as Microsoft Word counts it; never one word a clause.
   assert.equal(analyze('我是学生。', 'en', { segmenter: false }).words, 4);
+  // A superscript, a fraction or a circled number on its own is not a word here either.
+  assert.equal(analyze('x² ½ ① Ⅻ 3.14', 'en', { segmenter: false }).words, 3);
+  assert.equal(analyze('x² ½ ① Ⅻ 3.14').words, 3);
   // Grapheme counts match Intl.Segmenter on a mixed text.
   const mixed = '👨‍👩‍👧‍👦🇯🇵👍🏽1️⃣❤️‍🔥e\u0301क्षत्रिय স্ত্রী ที่ 各' + '각'.normalize('NFD') + '\r\n𠀋';
   assert.equal(analyze(mixed, 'en', { segmenter: false }).characters, graphemes(mixed));
@@ -315,6 +318,34 @@ test('counts update as you type; Copy copies, Clear clears and Undo brings it ba
     assert.equal(await page.locator(BOX).inputValue(), 'Copy me, 日本語 👍');
     assert.equal(await page.locator(stat('characters')).textContent(), '14');
     assert.doesNotMatch(await page.locator(ROOT).innerText(), GARBAGE);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('every browser counts the same words, whatever its segmenter calls word-like', async () => {
+  // Firefox's Intl.Segmenter cuts these where Chromium and Safari do, but says
+  // "not word-like" for many of the pieces (old count in Firefox in brackets).
+  const BY_HAND = {
+    'हिंदी में लिखा': 3, // [1] a word ending in a vowel sign before a space
+    'नमस्ते दुनिया। आप कैसे हैं? क्षत्रिय और स्त्री।': 8, // [3]
+    'cafe\u0301 au lait': 3, // [2] an accent written as a combining mark
+    '日本語のテキストです。': 4, // [3] 日本語 / の / テキスト / です
+    'これはペンです': 4, // [3] これ / は / ペン / です
+    '東京': 1, // [0] the last word of the text
+    'Ünïcödé 日本語': 2, // [1]
+    'x² ½ ① Ⅻ 3.14': 3, // x, Ⅻ, 3.14: a superscript or a fraction alone is not a word
+    '👍 — 🇯🇵 ...': 0,
+  };
+  const site = await open();
+  try {
+    const { page } = site;
+    await site.goto(ID);
+    for (const [text, words] of Object.entries(BY_HAND)) {
+      await page.locator(BOX).fill(text);
+      assert.equal(await page.locator(stat('words')).textContent(), String(words), JSON.stringify(text));
+    }
     assert.deepEqual(site.errors, []);
   } finally {
     await site.close();
@@ -450,9 +481,13 @@ test('a 1 MB paste never freezes the page and gives the same counts as counting 
     assert.equal(await page.locator(role('counting')).isHidden(), true);
 
     const expected = analyze(`${big} Extra words here`, 'en');
+    // Counted at once by this browser too, so a slice-by-slice count that drifts
+    // from the browser's own one-go count is caught in every engine.
+    const atOnce = await page.evaluate(async (text) => (await import('./tools/text-counter/tool.js')).analyze(text, 'en'), `${big} Extra words here`);
     const shown = await figures(page);
     for (const key of ['characters', 'noSpaces', 'words', 'sentences', 'lines', 'paragraphs', 'bytes']) {
       assert.equal(shown[key], new Intl.NumberFormat('en').format(expected[key]), key);
+      assert.equal(shown[key], new Intl.NumberFormat('en').format(atOnce[key]), `${key}, counted at once in the page`);
     }
     // Formatted independently with Intl: whole hours and minutes.
     const total = Math.round(expected.seconds / 60);

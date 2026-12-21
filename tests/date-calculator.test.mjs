@@ -614,6 +614,49 @@ async function withSite(options, run) {
   }
 }
 
+// Playwright's WebKit on Linux (WebKitGTK) draws a date box that takes no
+// keys: they reach it but leave it as it was, and it never reports badInput.
+// Safari has no such box: on a Mac it has month, day and year fields that take
+// keys (WebKit took them from Chromium), on an iPhone a picker that only gives
+// real dates. So in WebKit a test that types into a date box first puts it in
+// the state those keys leave Chromium's box in, with the events Chromium
+// sends, and then presses the keys themselves for their key events.
+const KEYLESS_DATE_BOXES = (process.env.BENRI_BROWSER || 'chromium') === 'webkit';
+
+/**
+ * Runs `press` (keys for the focused date `box`). In WebKit the box first gets
+ * what the keys leave in it: `value` ('' for no date) and `bad` (badInput: the
+ * fields hold something that is not a whole, real date).
+ */
+async function dateKeys(box, press, { value = '', bad = false } = {}) {
+  if (KEYLESS_DATE_BOXES) {
+    await box.evaluate(
+      (el, [next, bad]) => {
+        if (!('fakeBad' in el)) {
+          // badInput as a box with fields has it: set by keys, cleared by any new value.
+          const own = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+          el.fakeBad = false;
+          Object.defineProperty(el, 'value', {
+            configurable: true,
+            get: () => own.get.call(el),
+            set: (v) => {
+              el.fakeBad = false;
+              own.set.call(el, v);
+            },
+          });
+          Object.defineProperty(el, 'validity', { configurable: true, get: () => ({ badInput: el.fakeBad, valid: !el.fakeBad }) });
+        }
+        const changed = el.value !== next;
+        el.value = next;
+        el.fakeBad = bad;
+        if (changed) for (const type of ['input', 'change']) el.dispatchEvent(new Event(type, { bubbles: true }));
+      },
+      [value, bad],
+    );
+  }
+  await press();
+}
+
 function driver(page) {
   const view = (name) => page.locator(`${ROOT} [data-view="${name}"]`);
   const out = (name, key) => view(name).locator(`[data-out="${key}"]`);
@@ -745,7 +788,7 @@ test('empty, half-typed and impossible input stays neutral', async () => {
 
     // Half a date typed by hand: the browser reports no value yet, and nothing is flagged.
     await ui.date('between', 0).focus();
-    await page.keyboard.type('12');
+    await dateKeys(ui.date('between', 0), () => page.keyboard.type('12'), { bad: true });
     await neutral('between');
     assert.equal(await ui.date('between', 0).getAttribute('aria-invalid'), null);
 
@@ -1235,7 +1278,7 @@ test('a typed date that does not exist is explained once the box is left', async
     const error = ui.view('between').locator('.error').nth(1);
     // 30 February, typed by hand: the browser keeps it in the box but reports no value.
     await end.focus();
-    await page.keyboard.type('02302024');
+    await dateKeys(end, () => page.keyboard.type('02302024'), { bad: true });
     assert.equal(await end.inputValue(), '');
     assert.equal(await end.evaluate((el) => el.validity.badInput), true);
     // Still typing: nothing is flagged yet.
@@ -1259,7 +1302,7 @@ test('a typed date that does not exist is explained once the box is left', async
     // Correcting the day (30 → 28) clears the error and gives the answer.
     await end.focus();
     await page.keyboard.press('ArrowRight');
-    await page.keyboard.type('28');
+    await dateKeys(end, () => page.keyboard.type('28'), { value: '2024-02-28' });
     assert.equal(await end.inputValue(), '2024-02-28');
     assert.equal(await end.getAttribute('aria-invalid'), null);
     assert.equal(await error.isVisible(), false);
@@ -1270,7 +1313,7 @@ test('a typed date that does not exist is explained once the box is left', async
     const about = ui.date('about');
     await about.fill('');
     await about.focus();
-    await page.keyboard.type('0229');
+    await dateKeys(about, () => page.keyboard.type('0229'), { bad: true });
     assert.equal(await about.getAttribute('aria-invalid'), null);
     await ui.todayButton('about').focus();
     assert.equal(await about.getAttribute('aria-invalid'), 'true');
@@ -1279,13 +1322,13 @@ test('a typed date that does not exist is explained once the box is left', async
     await about.focus();
     await page.keyboard.press('ArrowRight');
     await page.keyboard.press('ArrowRight');
-    await page.keyboard.type('1900');
+    await dateKeys(about, () => page.keyboard.type('1900'), { bad: true });
     await ui.todayButton('about').focus();
     assert.equal(await about.getAttribute('aria-invalid'), 'true');
     await about.focus();
     await page.keyboard.press('ArrowRight');
     await page.keyboard.press('ArrowRight');
-    await page.keyboard.type('2000');
+    await dateKeys(about, () => page.keyboard.type('2000'), { value: '2000-02-29' });
     assert.equal(await about.inputValue(), '2000-02-29');
     assert.equal(await about.getAttribute('aria-invalid'), null);
     assert.equal(await ui.text('about', 'value'), 'Tuesday');
@@ -1297,7 +1340,7 @@ test('a typed date that does not exist is explained once the box is left', async
     assert.equal(await about.getAttribute('aria-invalid'), null);
     // "Today" rescues a broken box.
     await about.focus();
-    await page.keyboard.type('0230');
+    await dateKeys(about, () => page.keyboard.type('0230'), { bad: true });
     await ui.todayButton('about').click();
     assert.equal(await about.inputValue(), '2026-03-10');
     assert.equal(await about.getAttribute('aria-invalid'), null);
@@ -1585,19 +1628,19 @@ test('emptying a broken date box by hand clears its error at once', async () => 
     const error = ui.view('between').locator('.error').nth(1);
     await end.fill('2024-02-28');
     await end.focus();
-    await page.keyboard.press('Backspace'); // the month is gone: mm/28/2024
+    await dateKeys(end, () => page.keyboard.press('Backspace'), { bad: true }); // the month is gone: mm/28/2024
     await ui.view('between').getByRole('button', { name: 'Swap the dates' }).focus();
     assert.equal(await end.getAttribute('aria-invalid'), 'true');
     assert.equal(await error.isVisible(), true);
     // Back in the box, clearing the day leaves it half filled in: still wrong.
     await end.focus();
     await page.keyboard.press('ArrowRight');
-    await page.keyboard.press('Backspace');
+    await dateKeys(end, () => page.keyboard.press('Backspace'), { bad: true });
     assert.equal(await end.getAttribute('aria-invalid'), 'true');
     // Clearing the year too leaves an empty box, which is not an error. The
     // browser sends no input event for this (the value was '' throughout).
     await page.keyboard.press('ArrowRight');
-    await page.keyboard.press('Backspace');
+    await dateKeys(end, () => page.keyboard.press('Backspace'));
     assert.equal(await end.evaluate((el) => el.validity.badInput), false);
     assert.equal(await end.evaluate((el) => document.activeElement === el), true);
     assert.equal(await end.getAttribute('aria-invalid'), null);
@@ -1686,6 +1729,33 @@ test('dates before the Gregorian calendar say how they are counted', async () =>
   }
 });
 
+test('text at 200% on a 320 px phone: no view scrolls sideways, in any language', async () => {
+  // The "work days only" label is the longest line in the tool: in German it
+  // once pushed the page 31 px wide, because a checkbox label never shrank
+  // below its longest word.
+  const site = await open({ viewport: { width: 320, height: 640 }, contextOptions: { timezoneId: 'UTC' } });
+  try {
+    for (const lang of LANG_CODES) {
+      await site.goto('date-calculator', { lang });
+      const page = site.page;
+      const ui = driver(page);
+      await page.evaluate(() => (document.documentElement.style.fontSize = '200%'));
+      for (const [index, name] of [
+        [0, 'between'],
+        [1, 'add'],
+        [2, 'about'],
+      ]) {
+        await ui.mode(index);
+        const widths = await page.evaluate(() => [document.documentElement.scrollWidth, window.innerWidth]);
+        assert.ok(widths[0] <= widths[1], `${lang} ${name} at 200%: page is ${widths[0]}px wide in a ${widths[1]}px window`);
+      }
+    }
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
 test('each view has one heading, and a bad amount is read out', async () => {
   await withSite({}, async (page) => {
     const ui = driver(page);
@@ -1765,7 +1835,7 @@ test('nothing stale is read out once the answer has gone', async () => {
     await ui.date('between', 0).fill('');
     const end = ui.date('between', 1);
     await end.focus();
-    await page.keyboard.type('0230');
+    await dateKeys(end, () => page.keyboard.type('0230'), { bad: true });
     await ui.todayButton('between', 1).click();
     assert.equal(await end.inputValue(), '2026-03-10');
     assert.equal(await end.getAttribute('aria-invalid'), null);

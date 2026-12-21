@@ -2384,9 +2384,13 @@ test('browser: on a phone a switch that wraps has even rows, never one choice al
     await page.setViewportSize({ width: 1280, height: 800 });
     await site.goto('encoder', { lang: 'hi' });
     await page.setViewportSize({ width: 390, height: 800 });
+    // The switch is evened out on the frame after the one that wraps it, so
+    // for one frame it shows 5 + 1; Firefox's polling can land on that frame.
+    // Wait for the share-out (a width on every choice), then check the rows.
     await page.waitForFunction((root) => {
-      const tops = new Set([...document.querySelectorAll(`${root} [data-role="format"] .segmented__label`)].map((l) => Math.round(l.getBoundingClientRect().top)));
-      return tops.size === 2;
+      const labels = [...document.querySelectorAll(`${root} [data-role="format"] .segmented__label`)];
+      const tops = new Set(labels.map((l) => Math.round(l.getBoundingClientRect().top)));
+      return tops.size === 2 && labels.every((l) => l.style.flexBasis !== '');
     }, ROOT);
     assert.deepEqual(await rowsOf(page, 'format'), [3, 3]);
     await page.setViewportSize({ width: 1280, height: 800 });

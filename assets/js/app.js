@@ -252,6 +252,73 @@ function renderHeader() {
   const old = document.querySelector('.site-header');
   if (old) old.replaceWith(header);
   else app.before(header);
+  measureHeader(header);
+}
+
+// ------------------------------------------------- focus and the header ----
+//
+// The header stays at the top of the window, so a control the keyboard moves
+// to must not end up underneath it (WCAG 2.4.11). Browsers scroll a newly
+// focused control clear of html's scroll-padding (base.css), which is kept
+// equal to the header's height here. Firefox, though, does not scroll while
+// any of the control is inside the window, even when the header covers all
+// of it; so after Tab the control is checked and, if the header covers any
+// of it, scrolled to just below. Only after Tab: a tool that moves the focus
+// itself without scrolling, and shows something else (the timer), is left
+// as it is.
+
+let headerObserver = null;
+
+/** Keeps --header-size (base.css) equal to the header's height as it wraps and unwraps. */
+function measureHeader(header) {
+  if (typeof ResizeObserver !== 'function') return; // base.css then allows 5rem
+  if (!headerObserver) {
+    headerObserver = new ResizeObserver(() => {
+      const shown = document.querySelector('.site-header');
+      if (shown) document.documentElement.style.setProperty('--header-size', `${Math.ceil(shown.getBoundingClientRect().height)}px`);
+    });
+  }
+  headerObserver.disconnect();
+  headerObserver.observe(header);
+}
+
+function keepFocusClearOfHeader() {
+  // Down from Tab's keydown to the focus it moves (or to the key coming up).
+  // Not a timer: Chromium runs those only well after the next input events.
+  let tabbing = false;
+  const notTabbing = () => {
+    tabbing = false;
+  };
+  window.addEventListener(
+    'keydown',
+    (event) => {
+      tabbing = event.key === 'Tab';
+    },
+    true,
+  );
+  window.addEventListener('keyup', notTabbing, true);
+  window.addEventListener('pointerdown', notTabbing, true);
+  const reveal = (el) => {
+    const header = document.querySelector('.site-header');
+    if (!header || document.activeElement !== el || header.contains(el)) return;
+    // Only what comes after the header can be under it (the skip link is above it).
+    if (!(header.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) return;
+    const edge = header.getBoundingClientRect().bottom;
+    const box = el.getBoundingClientRect();
+    if (edge <= 0 || box.top >= edge || (!box.width && !box.height)) return;
+    // Room for the focus ring, as scroll-padding leaves (0.5rem).
+    const room = parseFloat(getComputedStyle(document.documentElement).fontSize) / 2 || 8;
+    window.scrollBy(0, box.top - edge - room);
+  };
+  document.addEventListener('focusin', (event) => {
+    if (!tabbing || !(event.target instanceof Element)) return;
+    tabbing = false;
+    reveal(event.target);
+    // Once more when the browser has done its own scrolling: WebKit scrolls
+    // to the focus only then, and Firefox may then still bring back into
+    // view the caret of a text box the focus has just left.
+    requestAnimationFrame(() => reveal(event.target));
+  });
 }
 
 function renderFooter() {
@@ -645,6 +712,7 @@ function start() {
   render({ moveFocus: focusHeading });
   syncThemeColor();
   wakeBackgroundTools();
+  keepFocusClearOfHeader();
 
   window.addEventListener('hashchange', async (event) => {
     if (PATH_MODE) {

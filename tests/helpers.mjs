@@ -1,4 +1,5 @@
-// Shared test setup: a local server plus a Chromium page.
+// Shared test setup: a local server plus a browser page (Chromium, or the
+// engine BENRI_BROWSER names: firefox, webkit).
 //
 //   import { open } from './helpers.mjs';
 //   const site = await open({ lang: 'ja' });
@@ -65,6 +66,10 @@ export async function serveBuilt() {
 // clipboard-read (writing needs none), Firefox neither; there these
 // preferences let a test page read the clipboard without a paste prompt.
 const FIREFOX_CLIPBOARD = { 'dom.events.testing.asyncClipboard': true, 'dom.events.asyncClipboard.readText': true, 'dom.events.asyncClipboard.clipboardItem': true };
+// Headless Chromium refuses notifications from the start; headless Firefox
+// would open a question nobody can answer and leave the request pending.
+// (A permission granted to an origin still wins over this default.)
+const FIREFOX_NOTIFICATIONS = { 'permissions.default.desktop-notification': 2 };
 const UNKNOWN_PERMISSIONS = { firefox: ['clipboard-read', 'clipboard-write'], webkit: ['clipboard-write'] };
 const knownPermissions = (engine, list) => list.filter((name) => !(UNKNOWN_PERMISSIONS[engine] || []).includes(name));
 
@@ -75,13 +80,26 @@ export async function open({ lang = 'en', viewport = { width: 1280, height: 800 
   const engine = process.env.BENRI_BROWSER || 'chromium';
   const chromium = loadPlaywright()[engine];
   const server = given ? { url: given.url, close: () => given.stop() } : await startServer();
-  const browser = await chromium.launch(engine === 'firefox' ? { firefoxUserPrefs: FIREFOX_CLIPBOARD } : {});
-  const options = { viewport, colorScheme, locale: 'en-US', ...contextOptions };
-  if (options.permissions) options.permissions = knownPermissions(engine, options.permissions);
-  const context = await browser.newContext(options);
+  let browser = null;
+  let context;
+  let page;
+  try {
+    browser = await chromium.launch(engine === 'firefox' ? { firefoxUserPrefs: { ...FIREFOX_CLIPBOARD, ...FIREFOX_NOTIFICATIONS } } : {});
+    const options = { viewport, colorScheme, locale: 'en-US', ...contextOptions };
+    if (options.permissions) options.permissions = knownPermissions(engine, options.permissions);
+    context = await browser.newContext(options);
+    page = await context.newPage();
+  } catch (error) {
+    // The caller gets nothing to close, and a browser or server left open
+    // would keep the test file running for ever: an option an engine refuses
+    // (Playwright's Firefox and a legacy zone id such as Asia/Calcutta) would
+    // look like a hang instead of one failed test.
+    if (browser) await browser.close().catch(() => {});
+    if (!given) await server.close();
+    throw error;
+  }
   const grant = context.grantPermissions.bind(context);
   context.grantPermissions = (list, opts) => grant(knownPermissions(engine, list), opts);
-  const page = await context.newPage();
   const errors = [];
   let stopped = false;
   page.on('console', (msg) => {

@@ -62,6 +62,14 @@ function scriptOf(cp) {
 }
 
 const HAS_WORD = /[\p{L}\p{N}]/u;
+// A piece the segmenter (or the fallback) cut out is a word when it has a
+// letter, a digit or a Roman numeral in it (² ½ ① on their own are not
+// words). In Chromium and Safari that is what isWordLike says, bar a handful
+// of rare characters, but Firefox's isWordLike says no for many real words, so
+// it is not asked: a word ending in a vowel sign or an accent before a space
+// (हिंदी में, café), the last word of Chinese or Japanese text (東京。),
+// particles (は, の), Thai (ไทย).
+const WORD_PIECE = /[\p{L}\p{Nd}\p{Nl}]/u;
 // A piece that ends like this does not end its sentence: a title, or an
 // initial ("J. R. R. Tolkien", "the U.S. Army"). Only spaces may follow; a
 // line break always ends a sentence.
@@ -234,7 +242,7 @@ export function* countSteps(text, locale = 'en', { segmenter: useSegmenter = tru
   const wordSeg = useSegmenter ? segmenter(locale, 'word') : null;
   if (wordSeg) {
     for (const part of wordSeg.segment(str)) {
-      if (part.isWordLike && HAS_WORD.test(part.segment)) {
+      if (WORD_PIECE.test(part.segment)) {
         out.words += 1;
         if (!scriptOf(part.segment.codePointAt(0))) otherWords += 1;
       }
@@ -253,7 +261,7 @@ export function* countSteps(text, locale = 'en', { segmenter: useSegmenter = tru
       // has no kana to mark where words end, so each character counts as one,
       // as Microsoft Word counts Chinese.
       if (kind === HAN) out.words += script[KANA] ? 1 : Array.from(m[0]).length;
-      else if (kind === KANA || HAS_WORD.test(m[0])) {
+      else if (kind === KANA || WORD_PIECE.test(m[0])) {
         out.words += 1;
         if (!kind) otherWords += 1;
       }
@@ -264,7 +272,7 @@ export function* countSteps(text, locale = 'en', { segmenter: useSegmenter = tru
     }
   } else {
     for (const token of str.split(/\s+/)) {
-      if (HAS_WORD.test(token)) {
+      if (WORD_PIECE.test(token)) {
         out.words += 1;
         if (!scriptOf(token.codePointAt(0))) otherWords += 1;
       }

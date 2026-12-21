@@ -616,6 +616,10 @@ export default {
     }
     const fromSelect = select([], { dataset: { role: 'from' }, onchange: () => unitChanged('from') });
     const toSelect = select([], { dataset: { role: 'to' }, onchange: () => unitChanged('to') });
+    // Safari lets the chosen unit's name run on past a select too narrow for
+    // it (Chrome and Firefox clip it), and that pushes the page sideways on a
+    // phone ("リットル毎100キロメートル" in Japanese does).
+    for (const box of [catSelect, fromSelect, toSelect]) box.style.overflow = 'hidden';
 
     const swapButton = h(
       'button',

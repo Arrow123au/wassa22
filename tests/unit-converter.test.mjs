@@ -1025,13 +1025,20 @@ test('figures are fitted again when the screen is turned or resized', async () =
     assert.deepEqual([wide.broken, wide.cut], [[], []]);
     const rowSize = () => page.locator(row('bit')).evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
     const wideRow = await rowSize();
+    // How wide the longest figure is at full size, and so whether a phone has
+    // room for it: that depends on the font each engine finds on this
+    // computer. Chromium's needs the smaller size at 320 px (231 px in a row of
+    // 216); Firefox's is narrower (201 px) and fits as it is.
+    const fullFigure = await page.locator(`${row('bit')} [data-figure]`).evaluate((el) => el.getBoundingClientRect().width);
 
     await page.setViewportSize({ width: 320, height: 700 });
     await page.waitForFunction((was) => parseFloat(getComputedStyle(document.querySelector('[data-role="result"]')).fontSize) < was, wide.result);
     const narrow = await figures(page);
     assert.deepEqual([narrow.broken, narrow.cut], [[], []]);
     assert.ok(narrow.sideways <= 0);
-    assert.ok((await rowSize()) < wideRow, 'the longest row stepped down a size too');
+    const room = await page.locator(row('bit')).evaluate((el) => el.parentElement.clientWidth);
+    if (fullFigure > room) assert.ok((await rowSize()) < wideRow, 'the longest row stepped down a size too');
+    else assert.equal(await rowSize(), wideRow, 'the longest row still fits at full size, and keeps it');
 
     // …and get their size back when there is room again.
     await page.setViewportSize({ width: 1280, height: 800 });

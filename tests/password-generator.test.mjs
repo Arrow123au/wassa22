@@ -650,6 +650,14 @@ const mode = (page, index) => page.locator(`${ROOT} .segmented__label`).nth(inde
 const freshButton = (page) => page.locator(`${ROOT} .btn-row .btn`).nth(1);
 const stat = (page, name) => page.locator(`${ROOT} [data-stat="${name}"]`).textContent();
 const waitForText = (page, selector, text) => page.waitForFunction(([sel, wanted]) => document.querySelector(sel)?.textContent === wanted, [selector, text]);
+// The size of an element in CSS pixels, as the page measures it. Playwright's
+// boundingBox() in Firefox passes through page coordinates of single
+// precision, so a 44 px button 1000 px down the page comes back 43.99994 px.
+const cssBox = (locator) =>
+  locator.evaluate((el) => {
+    const { width, height } = el.getBoundingClientRect();
+    return { width, height };
+  });
 const noSidewaysScroll = async (page, label) => {
   const [scroll, client] = await page.evaluate(() => [document.documentElement.scrollWidth, document.documentElement.clientWidth]);
   assert.ok(scroll <= client, `${label}: page is ${scroll}px wide in a ${client}px window`);
@@ -940,7 +948,11 @@ test('passphrase: a word list that will not load is explained, and Try again wor
   try {
     await site.goto('password-generator');
     const { page } = site;
-    await page.route('**/wordlist.js*', (route) => route.abort());
+    let refused = 0;
+    await page.route('**/wordlist.js*', (route) => {
+      refused += 1;
+      return route.abort();
+    });
     await mode(page, 1);
     const alert = page.locator(`${ROOT} [role="alert"]`);
     await alert.waitFor();
@@ -960,7 +972,12 @@ test('passphrase: a word list that will not load is explained, and Try again wor
     await page.waitForFunction((sel) => document.querySelector(sel)?.textContent, `${ROOT} [data-secret="main"]`);
     assert.equal((await secret(page)).split('-').length, 5);
     assert.equal(await alert.count(), 0);
-    assert.ok(site.errors.length > 0 && site.errors.every((e) => /Failed to load resource|ERR_FAILED/.test(e)), site.errors.join('\n'));
+    assert.ok(refused > 0, 'the word list was asked for and refused');
+    // Chromium writes the refused request to the page's console; Firefox and
+    // WebKit do not pass a failed load on as a console message at all. In
+    // every engine nothing else (an unhandled rejection above all) is logged.
+    const logsFailedLoads = (process.env.BENRI_BROWSER || 'chromium') === 'chromium';
+    assert.ok((site.errors.length > 0 || !logsFailedLoads) && site.errors.every((e) => /Failed to load resource|ERR_FAILED/.test(e)), site.errors.join('\n'));
   } finally {
     await site.close();
   }
@@ -1016,7 +1033,7 @@ test('several at once: five more, each with its own copy button', async () => {
     const third = page.getByRole('button', { name: strings.en.copyNth.replace('{n}', '3') });
     await third.click();
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), list[2]);
-    const size = await third.boundingBox();
+    const size = await cssBox(third);
     assert.ok(size.width >= 44 && size.height >= 44, 'touch target');
 
     await freshButton(page).click();
@@ -1232,7 +1249,7 @@ test('all ten languages: every mode mounts cleanly and nothing scrolls sideways 
         await noSidewaysScroll(page, `${lang} mode ${index}`);
         // Controls are big enough to hit with a thumb.
         for (const button of await page.locator(`${ROOT} button:visible`).all()) {
-          const box = await button.boundingBox();
+          const box = await cssBox(button);
           assert.ok(box.height >= 44 && box.width >= 44, `${lang}: button ${Math.round(box.width)}x${Math.round(box.height)}`);
         }
       }
@@ -1240,12 +1257,50 @@ test('all ten languages: every mode mounts cleanly and nothing scrolls sideways 
       await mode(page, 0);
       await page.locator(`${ROOT} [data-option="customSymbols"]`).fill('abc');
       await page.locator(`${ROOT} [data-option="length"]`).fill('1');
-      assert.deepEqual(await page.locator(`${ROOT} .error:visible`).allInnerTexts(), [s.rangeError.replace('{min}', '4').replace('{max}', '128'), s.symbolsError]);
+      const errors = page.locator(`${ROOT} .error:visible`);
+      const expected = [s.rangeError.replace('{min}', '4').replace('{max}', '128'), s.symbolsError];
+      // Firefox leaves the invisible direction isolates around "! # %" in the
+      // Arabic text (U+2066, U+2069) out of innerText; textContent keeps them.
+      // Elsewhere innerText is compared with them, exactly as it was.
+      const isolates = (text) => ((process.env.BENRI_BROWSER || 'chromium') === 'firefox' ? text.replace(/[\u2066-\u2069]/g, '') : text);
+      assert.deepEqual((await errors.allInnerTexts()).map(isolates), expected.map(isolates));
+      assert.deepEqual(await errors.allTextContents(), expected);
       await noSidewaysScroll(page, `${lang} with errors`);
       await page.locator(`${ROOT} [data-option="customSymbols"]`).fill('');
       await page.locator(`${ROOT} [data-option="length"]`).fill('128');
       await noSidewaysScroll(page, `${lang} at 128 characters`);
       await page.locator(`${ROOT} [data-option="length"]`).fill('20');
+    }
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('text at 200% on a 320 px phone: no mode scrolls sideways, in any language', async () => {
+  // Found wanting: a checkbox label's longest word ("großschreiben") held its
+  // line open in every browser, and in Safari the chosen separator's name ran
+  // on past its select (French, German).
+  const site = await open({ viewport: { width: 320, height: 640 } });
+  try {
+    const { page } = site;
+    for (const lang of LANG_CODES) {
+      await site.goto('password-generator', { lang });
+      if (lang === LANG_CODES[0]) await page.locator(`${ROOT} [data-option="more"]`).check();
+      await page.evaluate(() => (document.documentElement.style.fontSize = '200%'));
+      for (const index of [0, 1, 2]) {
+        await mode(page, index);
+        await page.waitForFunction((sel) => document.querySelector(sel)?.textContent, `${ROOT} [data-secret="main"]`);
+        if (index === 1) {
+          // Every separator's name, chosen and shown in its box.
+          for (const separator of ['hyphen', 'space', 'dot', 'underscore', 'none']) {
+            await page.locator(`${ROOT} [data-option="separator"]`).selectOption(separator);
+            await noSidewaysScroll(page, `${lang} at 200%, separator ${separator}`);
+          }
+        }
+        await noSidewaysScroll(page, `${lang} at 200%, mode ${index}`);
+      }
+      await page.evaluate(() => (document.documentElement.style.fontSize = ''));
     }
     assert.deepEqual(site.errors, []);
   } finally {
@@ -1514,8 +1569,15 @@ for (const [width, name] of [
 test('the fit follows the window when it is resized or turned', async () => {
   const site = await open({ viewport: { width: 1280, height: 800 } });
   try {
-    await site.goto('password-generator');
     const { page } = site;
+    // A "ResizeObserver loop" error reaches the page's error handlers in every
+    // engine, but only WebKit's (Safari's console) passes it on to the test as
+    // a page error, so the page's own error events are collected as well.
+    await page.addInitScript(() => {
+      window.__errors = [];
+      window.addEventListener('error', (event) => window.__errors.push(String(event.message)));
+    });
+    await site.goto('password-generator');
     const main = `${ROOT} [data-secret="main"]`;
     const size = () => page.locator(main).evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
     const text = await secret(page);
@@ -1529,6 +1591,7 @@ test('the fit follows the window when it is resized or turned', async () => {
       assert.ok(await staysInside(page, main), `${width}px`);
     }
     assert.equal(last, 32);
+    assert.deepEqual(await page.evaluate(() => window.__errors), []);
     assert.deepEqual(site.errors, []);
   } finally {
     await site.close();
@@ -1581,6 +1644,48 @@ test('selecting the secret by hand and copying it gives exactly the secret, howe
       await check(`passphrase joined by ${separator}`);
     }
     assert.equal((await secret(page)).split('.').length, 12);
+    assert.deepEqual(site.errors, []);
+  } finally {
+    await site.close();
+  }
+});
+
+test('a secret selected by hand is still all selected when the window is resized or turned, and a new one never comes up selected', async () => {
+  // Fitting a secret again paints it with new nodes. Found wanting: Safari
+  // then shrank a selected passphrase to part of it, so that copying it by
+  // hand gave only part of the secret; Chromium and Firefox let go of a
+  // selected extra one; and Firefox and Safari showed a new secret selected.
+  const site = await open({ viewport: { width: 320, height: 700 }, contextOptions: { permissions: ['clipboard-read', 'clipboard-write'] } });
+  try {
+    await site.goto('password-generator');
+    const { page } = site;
+    const main = `${ROOT} [data-secret="main"]`;
+    const fourth = `${ROOT} li:nth-child(4) [data-secret="extra"]`;
+    const selected = () => page.evaluate(() => getSelection().toString());
+    await mode(page, 1);
+    await page.waitForFunction((sel) => document.querySelector(sel)?.textContent, main);
+    await page.locator(`${ROOT} [data-option="words"]`).fill('10');
+    await page.locator(`${ROOT} [data-option="more"]`).check();
+    for (const [label, box, sel, widths] of [
+      ['the passphrase', `${ROOT} .output`, main, [400, 360, 700]],
+      ['the fourth one', fourth, fourth, [320, 400]],
+    ]) {
+      const text = await page.locator(sel).textContent();
+      await page.locator(box).first().click();
+      assert.equal(await selected(), text, `${label}: selected`);
+      for (const width of widths) {
+        // Marks what is painted now and waits until it has been painted again.
+        await page.locator(sel).evaluate((el) => (el.firstChild.stale = true));
+        await page.setViewportSize({ width, height: 700 });
+        await page.waitForFunction((s) => !document.querySelector(s).firstChild.stale, sel);
+        assert.equal(await selected(), text, `${label} at ${width}px: still all of it selected`);
+      }
+      await page.keyboard.press('Control+C');
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), text, `${label}: copied by hand after a resize`);
+    }
+    await page.locator(`${ROOT} .output`).first().click();
+    await freshButton(page).click();
+    assert.equal(await selected(), '', 'a new passphrase comes up unselected');
     assert.deepEqual(site.errors, []);
   } finally {
     await site.close();

@@ -1315,7 +1315,13 @@ export default {
             return;
           }
           let permission = Notification.permission;
+          // Switched off while the browser asks, so that it is not asked twice.
+          // Every browser then moves the keyboard focus from the box to the
+          // page itself; it is given back with the answer, so the explanation
+          // is read out and Tab goes on from here.
+          let refocus = false;
           if (permission === 'default') {
+            refocus = document.activeElement === input;
             input.disabled = true;
             permission = await askNotificationPermission();
             input.disabled = false;
@@ -1327,6 +1333,8 @@ export default {
             notifyBlocked.hidden = false;
             input.setAttribute('aria-describedby', notifyBlocked.id);
           }
+          const lost = !document.activeElement || document.activeElement === document.body;
+          if (refocus && lost && input.isConnected) input.focus();
         },
         { dataset: { tm: 'notify' } },
       );
@@ -1504,6 +1512,9 @@ export default {
       testSound.disabled = !core.settings.sound;
       if (sound.input.checked !== core.settings.sound) sound.input.checked = core.settings.sound;
       if (volume.value !== String(core.settings.volume)) volume.value = String(core.settings.volume);
+      // The same for notifications (the browser's answer can come after a
+      // language switch has built a new box), except while the browser asks.
+      if (notify && !notify.input.disabled && notify.input.checked !== core.settings.notify) notify.input.checked = core.settings.notify;
     }
 
     function paintWatchClock(now) {

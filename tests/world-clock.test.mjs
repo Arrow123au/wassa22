@@ -399,7 +399,37 @@ test('Hanoi keeps its own history, and a zone name does not drag in its neighbou
 
 // --------------------------------------------------------------- browser ----
 
+const engine = process.env.BENRI_BROWSER || 'chromium';
 const clean = async (locator) => (await locator.innerText()).replace(/\s+/g, ' ').trim();
+// clean() for a city's details line or the hour table. WebKit's innerText
+// leaves out two breaks that Chromium's and Firefox's keep, though nobody sees
+// or hears the difference (a selection copied in WebKit keeps both): the space
+// where a details line wraps between two of its pieces, and the line break
+// before a visually hidden (absolutely positioned) label in a cell. In WebKit
+// put those back, and only those: a space the page has, before a piece that
+// starts a new line, and a break before a label that is positioned. Elsewhere
+// this is clean().
+const spaced = (locator) =>
+  engine !== 'webkit'
+    ? clean(locator)
+    : locator.evaluate((el) => {
+        let text = el.innerText;
+        let from = 0;
+        for (const part of el.querySelectorAll('.wc-piece, .visually-hidden')) {
+          const shown = part.innerText;
+          const at = shown ? text.indexOf(shown, from) : -1;
+          if (at < 0) continue;
+          const space = part.previousSibling;
+          const before = part.previousElementSibling;
+          const apart = part.classList.contains('visually-hidden')
+            ? getComputedStyle(part).position === 'absolute'
+            : space?.nodeType === Node.TEXT_NODE && /^\s+$/.test(space.data) && !!before && part.getBoundingClientRect().top >= before.getBoundingClientRect().bottom - 1;
+          const gap = apart && at > 0 && !/\s/.test(text[at - 1]) ? '\n' : '';
+          text = text.slice(0, at) + gap + text.slice(at);
+          from = at + gap.length + shown.length;
+        }
+        return text.replace(/\s+/g, ' ').trim();
+      });
 const sideways = (page) => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
 const cityOrder = (page) => page.locator('[data-wc="list"] > li').evaluateAll((items) => items.map((li) => li.dataset.city));
 const viewLabel = (page, index) => page.locator('#tool-world-clock .segmented').first().locator('label').nth(index);
@@ -425,15 +455,15 @@ test('clocks show the right time in every listed city', async () => {
 
     const row = (id) => page.locator(`[data-city="${id}"]`);
     assert.equal(await clean(row('new-york').locator('.wc-city__time')), '3:30 PM');
-    assert.match(await clean(row('new-york').locator('.wc-city__meta')), /United States · UTC\u22125 · 6 hr behind you/);
+    assert.match(await spaced(row('new-york').locator('.wc-city__meta')), /United States · UTC\u22125 · 6 hr behind you/);
     assert.equal(await row('new-york').locator('.wc-city__day').isVisible(), false);
     assert.equal(await clean(row('london').locator('.wc-city__time')), '8:30 PM');
-    assert.match(await clean(row('london').locator('.wc-city__meta')), /UTC\+0 · 1 hr behind you/);
+    assert.match(await spaced(row('london').locator('.wc-city__meta')), /UTC\+0 · 1 hr behind you/);
     assert.equal(await clean(row('tokyo').locator('.wc-city__time')), '5:30 AM');
-    assert.match(await clean(row('tokyo').locator('.wc-city__meta')), /Japan · UTC\+9 · 8 hr ahead of you/);
+    assert.match(await spaced(row('tokyo').locator('.wc-city__meta')), /Japan · UTC\+9 · 8 hr ahead of you/);
     assert.equal(await clean(row('tokyo').locator('.wc-city__day')), 'Tomorrow Fri, Jan 16');
     assert.equal(await clean(row('sydney').locator('.wc-city__time')), '7:30 AM');
-    assert.match(await clean(row('sydney').locator('.wc-city__meta')), /UTC\+11/); // summer time in January
+    assert.match(await spaced(row('sydney').locator('.wc-city__meta')), /UTC\+11/); // summer time in January
 
     // 24-hour clock, remembered after a reload.
     await formatLabel(page, 1).click();
@@ -647,13 +677,13 @@ test('meeting table marks working and waking hours with more than colour', async
     const rows = page.locator('.wc-meet tbody tr');
     assert.equal(await rows.count(), 24);
     // 14:00 in London is 09:00 in New York: working hours for both.
-    assert.equal(await clean(rows.nth(14)), '● 14:00 , working hours ● 09:00 , working hours ● working hours');
+    assert.equal(await spaced(rows.nth(14)), '● 14:00 , working hours ● 09:00 , working hours ● working hours');
     assert.equal(await rows.nth(14).getAttribute('data-all'), 'work');
     // 13:00 / 08:00: working in London, merely awake in New York.
-    assert.equal(await clean(rows.nth(13)), '● 13:00 , working hours ○ 08:00 , awake ○ awake');
+    assert.equal(await spaced(rows.nth(13)), '● 13:00 , working hours ○ 08:00 , awake ○ awake');
     // 03:00 / 22:00 the day before: asleep, and New York is on the previous date.
     // The small "−1" is for the eye; a screen reader is told "Previous day".
-    assert.equal(await clean(rows.nth(3)), '– 03:00 , asleep – 22:00\u22121 , Previous day, asleep');
+    assert.equal(await spaced(rows.nth(3)), '– 03:00 , asleep – 22:00\u22121 , Previous day, asleep');
     assert.equal(await rows.nth(3).getAttribute('data-all'), 'asleep');
     assert.equal(await rows.nth(3).locator('sup').getAttribute('class'), 'ltr wc-cell__shift');
     assert.equal(await rows.nth(3).locator('sup').getAttribute('aria-hidden'), 'true');
@@ -849,16 +879,30 @@ test('works when the device zone is not a listed city, and without Intl.supporte
 
 test('other zones can be added by name, and a renamed zone id is recognised', async () => {
   // Chromium reports India as "Asia/Calcutta"; the city list says "Asia/Kolkata".
-  const site = await open({ contextOptions: { timezoneId: 'Asia/Calcutta' } });
+  // Firefox and WebKit report the new name, and Playwright's Firefox refuses
+  // the old one: there the page is opened on the new name (Firefox) and told
+  // the old one, as Chromium would tell it.
+  const site = await open({ contextOptions: { timezoneId: engine === 'firefox' ? 'Asia/Kolkata' : 'Asia/Calcutta' } });
   try {
+    if (engine !== 'chromium') {
+      await site.context.addInitScript(() => {
+        const resolvedOptions = Intl.DateTimeFormat.prototype.resolvedOptions;
+        Intl.DateTimeFormat.prototype.resolvedOptions = function () {
+          const options = resolvedOptions.call(this);
+          if (options.timeZone === 'Asia/Kolkata') options.timeZone = 'Asia/Calcutta';
+          return options;
+        };
+      });
+    }
     await site.page.clock.setFixedTime(new Date('2026-01-15T12:00:00Z'));
     await site.goto('world-clock');
     const page = site.page;
+    assert.equal(await page.evaluate(() => new Intl.DateTimeFormat().resolvedOptions().timeZone), 'Asia/Calcutta');
     assert.equal(await clean(page.locator('[data-wc="local-time"]')), '5:30:00 PM');
     assert.equal(await clean(page.locator('[data-wc="local-offset"]')), 'UTC+5:30');
     await page.fill('[data-wc="search"]', 'delhi');
     await page.locator('[data-wc="results"] button').first().click();
-    assert.match(await clean(page.locator('[data-city="delhi"] .wc-city__meta')), /India · UTC\+5:30 · Same time as you/);
+    assert.match(await spaced(page.locator('[data-city="delhi"] .wc-city__meta')), /India · UTC\+5:30 · Same time as you/);
 
     // A zone that is not one of the curated cities, found through Intl.
     await page.fill('[data-wc="search"]', 'oslo');
@@ -1003,7 +1047,7 @@ test('older browsers: durations and day tags stay in the language, countries sti
     // In English the country is shown as well.
     await site.goto('world-clock', { lang: 'en' });
     await viewLabel(page, 0).click();
-    assert.match(await clean(page.locator('[data-city="new-york"] .wc-city__meta')), /^United States · UTC\u22124 · 9 hr 45 min behind you$/);
+    assert.match(await spaced(page.locator('[data-city="new-york"] .wc-city__meta')), /^United States · UTC\u22124 · 9 hr 45 min behind you$/);
     assert.deepEqual(site.errors, []);
   } finally {
     await site.close();
@@ -1139,7 +1183,7 @@ test('a device set to a bare offset shows the offset, not a name with the sign r
     assert.equal(await clean(page.locator('[data-wc="local-offset"]')), 'UTC\u221212');
     assert.equal(await page.locator('[data-wc="local-zone"]').count(), 0);
     assert.doesNotMatch(await clean(page.locator('#tool-world-clock')), /Etc|GMT\+12/);
-    assert.match(await clean(page.locator('[data-city="tokyo"] .wc-city__meta')), /UTC\+9 · 21 hr ahead of you/);
+    assert.match(await spaced(page.locator('[data-city="tokyo"] .wc-city__meta')), /UTC\+9 · 21 hr ahead of you/);
     assert.equal(await clean(page.locator('[data-city="tokyo"] .wc-city__time')), '9:00 PM'); // still the 15th there
     assert.equal(await page.locator('[data-city="tokyo"] .wc-city__day').isVisible(), false);
     await openConvert(page);
@@ -1162,6 +1206,11 @@ test('phones: figures stay with their units, dates stay whole, the big clock sta
       assert.ok(counts.length >= atLeast, `${label}: nothing matches ${selector}`);
       for (const [text, lines] of counts) assert.equal(lines, 1, `${label}: "${text}" (${selector}) is on ${lines} lines`);
     };
+    // Playwright's Firefox waits after setViewportSize() until the page's
+    // window is that wide, but a mobile context's empty first page has no
+    // viewport tag and stays 980 px wide, so it would wait forever. Open the
+    // tool (which has the tag) before resizing.
+    await site.goto('world-clock', { lang: 'de' });
     for (const lang of ['de', 'hi', 'ar', 'ko', 'ja']) {
       for (const width of [320, 360, 390]) {
         const label = `${lang} ${width}`;
@@ -1277,8 +1326,8 @@ test('a day the calendar skipped: the notice names the day used, and the tables 
     // The hour table shows the day that was used, and its noon row says the same as the answer.
     assert.equal(await page.locator('.wc-meet tbody tr').count(), 24);
     assert.match(await clean(page.locator('[data-wc="meet"]')), /each hour of Saturday, December 31, 2011/);
-    assert.equal(await clean(page.locator('.wc-meet tbody tr').nth(12).locator('th')), '● 12:00 PM , working hours');
-    assert.equal(await clean(page.locator('.wc-meet tbody tr').nth(12).locator('td').first()), '– 10:00 PM\u22121 , Previous day, asleep');
+    assert.equal(await spaced(page.locator('.wc-meet tbody tr').nth(12).locator('th')), '● 12:00 PM , working hours');
+    assert.equal(await spaced(page.locator('.wc-meet tbody tr').nth(12).locator('td').first()), '– 10:00 PM\u22121 , Previous day, asleep');
 
     // Clocks that jump at midnight: 23:30 becomes 00:30 on the next date.
     await page.selectOption('[data-wc="from"]', 'nuuk');

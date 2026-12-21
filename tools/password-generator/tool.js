@@ -390,6 +390,10 @@ const REFRESH_ICON = ['M4.500 9.500A8 8 0 0 1 19 8', 'M19.500 3.500V8H15', 'M19.
 const LIST_URL = 'https://www.eff.org/dice';
 const LICENSE_URL = 'https://creativecommons.org/licenses/by/3.0/us/';
 const RATINGS = ['weak', 'fair', 'strong', 'veryStrong'];
+// A checkbox label may be narrower than its longest word, which then breaks
+// instead of pushing the page sideways ("großschreiben" with the text size
+// doubled on a phone).
+const SHRINKS = { minInlineSize: '0' };
 const RATING_COLOR = { weak: 'var(--danger)', fair: 'var(--blue)', strong: 'var(--ok)', veryStrong: 'var(--ok)' };
 const OVER_KEYS = { thousand: 'overThousand', million: 'overMillion', billion: 'overBillion', trillion: 'overTrillion' };
 const UNIT_KEYS = { second: 'unitSecond', minute: 'unitMinute', hour: 'unitHour', day: 'unitDay', month: 'unitMonth', year: 'unitYear' };
@@ -457,6 +461,27 @@ function paint(el, text, tinted, rows) {
     el.append(piece);
     if (i < rows.length - 1) el.append(h('wbr'));
   });
+}
+
+// Paints a secret into `el` inside the box the person selects it in (a click
+// on an .output selects all of it). Painting replaces the nodes under a
+// selection, and browsers differ in what they then make of it: Chromium lets
+// go of it; Firefox and Safari keep one that spanned the whole box, so a new
+// secret came up already selected (and in Safari the click meant to select it
+// cleared it); and Safari could shrink a selected passphrase to part of it,
+// so that copying it by hand after the phone was turned gave only part of the
+// secret. So a selection in the box is let go first, and when it held all of
+// the same secret (a refit), all of it is selected again.
+function repaint(box, el, text, tinted, rows) {
+  const selection = typeof getSelection === 'function' ? getSelection() : null;
+  const range = selection && selection.rangeCount ? selection.getRangeAt(0) : null;
+  let whole = false;
+  if (range && !range.collapsed && box.contains(range.commonAncestorContainer)) {
+    whole = box.textContent === text && selection.toString() === text;
+    selection.removeAllRanges();
+  }
+  paint(el, text, tinted, rows);
+  if (whole) selection.selectAllChildren(el);
 }
 
 // For a box that could not be measured. A long random password fills each
@@ -691,7 +716,7 @@ export default {
         const width = innerWidth(outputEl);
         const plan = layoutSecret(current.text.length, width, width > 0 ? advanceOf(outputEl, '700') : 0, { rem: rootPx(), pieces: current.pieces });
         valueEl.style.fontSize = plan.rows ? `${Math.floor(plan.size * 100) / 100}px` : sizeFor(current.text.length);
-        paint(valueEl, current.text, tinted, plan.rows);
+        repaint(outputEl, valueEl, current.text, tinted, plan.rows);
         wrapFor(valueEl, plan.rows ? '' : opts.mode);
       } else {
         clear(valueEl);
@@ -701,7 +726,7 @@ export default {
         if (!secret) return;
         const width = innerWidth(out);
         const plan = layoutSecret(secret.text.length, width, width > 0 ? advanceOf(out, '400') : 0, { pieces: secret.pieces, fixed: parseFloat(getComputedStyle(out).fontSize) || 0 });
-        paint(out, secret.text, tinted, plan.rows);
+        repaint(out, out, secret.text, tinted, plan.rows);
         wrapFor(out, plan.rows ? '' : opts.mode);
       });
     }
@@ -837,7 +862,7 @@ export default {
     function check(label, key, onchange, extra) {
       const input = h('input', { type: 'checkbox', checked: opts[key], dataset: { option: key } });
       input.addEventListener('change', () => onchange(input));
-      return h('label', { class: 'check' }, input, h('span', null, label, extra ? [' ', extra] : null));
+      return h('label', { class: 'check', style: SHRINKS }, input, h('span', { style: SHRINKS }, label, extra ? [' ', extra] : null));
     }
 
     // Checkboxes side by side where there is room, one per line where not.
@@ -940,6 +965,10 @@ export default {
           },
         },
       );
+      // Safari lets the chosen name run on past a select too narrow for it
+      // (Chrome and Firefox clip it), which with the text size doubled on a
+      // phone pushes the page sideways (French, German).
+      separator.style.overflow = 'hidden';
       // Ordinary links, like every other link on the site: no new tab that
       // nobody was told about. The address of this page is not passed on.
       const link = (href, text) => h('a', { href, rel: 'noopener noreferrer', lang: 'en' }, text);
@@ -1006,7 +1035,7 @@ export default {
             stats,
             h('div', { class: 'stack stack--tight' }, h('p', { class: 'note' }, t('crackHint')), pinNoteEl),
             h('hr', { class: 'divider' }),
-            h('label', { class: 'check' }, moreInput, h('span', null, t('more', { count: fmt.number(MORE_COUNT) }))),
+            h('label', { class: 'check', style: SHRINKS }, moreInput, h('span', { style: SHRINKS }, t('more', { count: fmt.number(MORE_COUNT) }))),
             moreList,
           ),
           h('section', { class: 'panel stack' }, h('h2', { class: 'panel__title' }, t('options')), optionsBody),
@@ -1023,9 +1052,17 @@ export default {
     else regenerate();
 
     // The column the secret sits in changes width with the window (and
-    // between one and two columns), so the fit is redone when it does.
+    // between one and two columns), so the fit is redone when it does. It is
+    // redone in the next frame, not inside the observer's callback: resizing
+    // the observed box from there is a "ResizeObserver loop" error in every
+    // browser, and one that Safari also shows in its console as an error.
+    let refitFrame = 0;
     const refit = () => {
-      if (alive && outputEl.clientWidth !== laidOutAt) layout();
+      if (refitFrame) return;
+      refitFrame = requestAnimationFrame(() => {
+        refitFrame = 0;
+        if (alive && outputEl.clientWidth !== laidOutAt) layout();
+      });
     };
     const watcher = typeof ResizeObserver === 'function' ? new ResizeObserver(refit) : null;
     if (watcher) watcher.observe(outputEl);
@@ -1034,6 +1071,7 @@ export default {
     return () => {
       if (watcher) watcher.disconnect();
       else window.removeEventListener('resize', refit);
+      cancelAnimationFrame(refitFrame);
       clearTimeout(lastSetTimer);
       // A change of language mounts the tool again at the same address, and
       // the secrets on screen are handed over to it. Anything else means the

@@ -144,6 +144,15 @@ test('moving between pages: focus, title, back and forward, and quick changes', 
 
 test('a tool that fails to load, throws while opening or while closing', async () => {
   const site = await open();
+  // What each console error says, read from the values logged: for an Error
+  // handed to console.error(), Playwright's Firefox gives as the message text
+  // only its class ("Error"), where Chromium and WebKit give "Error: <message>".
+  const said = [];
+  site.page.on('console', (msg) => {
+    if (msg.type() !== 'error') return;
+    const parts = msg.args().map((arg) => arg.evaluate((v) => (v instanceof Error ? `${v.name}: ${v.message}` : String(v))).catch(() => ''));
+    said.push(Promise.all(parts).then((values) => [msg.text(), ...values].join(' ')));
+  });
   try {
     await site.page.route('**/tools/encoder/tool.js', (route) => route.fulfill({ status: 500, body: '' }));
     await site.page.route('**/tools/qr-code/tool.js', (route) =>
@@ -167,13 +176,23 @@ test('a tool that fails to load, throws while opening or while closing', async (
     await site.page.click('#tool-qr-code [role="alert"] button');
     await site.page.waitForSelector('#tool-qr-code textarea, #tool-qr-code input');
     site.errors.length = 0;
+    said.length = 0;
     await site.page.goto(`${site.url}#/timer`);
     await site.page.waitForSelector('#tool-timer > *');
+    // Closing the timer reports its broken cleanup, and the next page opens all the same.
+    const reported = site.page.waitForEvent('console', { predicate: (msg) => msg.type() === 'error', timeout: 5000 });
     await site.page.evaluate(() => {
       location.hash = '#/text-counter';
     });
     await site.page.waitForSelector('#tool-text-counter textarea');
-    assert.ok(site.errors.every((e) => /broken cleanup/.test(e)), site.errors.join('\n'));
+    await reported;
+    // (Firefox's text is just "Error"; below, the logged value is read in every engine.)
+    if (process.env.BENRI_BROWSER !== 'firefox') assert.ok(site.errors.every((e) => /broken cleanup/.test(e)), site.errors.join('\n'));
+    // The one thing reported is the broken cleanup.
+    const logged = await Promise.all(said);
+    assert.equal(logged.length, site.errors.filter((e) => e.startsWith('console: ')).length, site.errors.join('\n'));
+    assert.ok(logged.every((e) => /broken cleanup/.test(e)), logged.join('\n'));
+    assert.ok(site.errors.filter((e) => !e.startsWith('console: ')).every((e) => /broken cleanup/.test(e)), site.errors.join('\n'));
   } finally {
     await site.close();
   }

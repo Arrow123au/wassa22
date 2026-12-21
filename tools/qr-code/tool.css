@@ -71,6 +71,13 @@
   padding-inline: min(1rem, 5vw); /* 1rem at ordinary sizes */
 }
 
+/* Safari lets the chosen option's text run on past a select that is too
+   narrow for it (Chrome and Firefox clip it), and that pushes the page
+   sideways: with the text size doubled on a phone, "1024 × 1024 px" does. */
+[data-tool='qr-code'] .select {
+  overflow: hidden;
+}
+
 /* Two fields side by side whose hints differ in length: line up the labels. */
 [data-tool='qr-code'] .qr-pair {
   align-items: flex-start;

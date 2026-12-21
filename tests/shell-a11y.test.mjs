@@ -206,19 +206,41 @@ test('the sticky header never hides the control that has focus', async () => {
       await site.page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
       await site.page.focus('.site-footer a');
       const hidden = [];
+      const covered = [];
       for (let i = 0; i < 40; i++) {
         await site.page.keyboard.press('Shift+Tab');
+        // What a person sees once the browser is done: WebKit scrolls to the
+        // focus at its next frame, and Firefox may then still scroll back to
+        // the caret of the text box just left.
+        await site.page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
         const r = await site.page.evaluate(() => {
           const el = document.activeElement;
           if (!el || el === document.body || el.closest('.site-header')) return null;
           const b = el.getBoundingClientRect();
           const header = document.querySelector('.site-header').getBoundingClientRect();
-          return { name: el.textContent.trim().slice(0, 20) || el.tagName, hidden: b.bottom <= header.bottom };
+          return { name: el.textContent.trim().slice(0, 20) || el.tagName, hidden: b.bottom <= header.bottom, covered: b.top < header.bottom - 0.5 };
         });
         if (r === null) break;
         if (r.hidden) hidden.push(r.name);
+        if (r.covered) covered.push(r.name);
       }
       assert.deepEqual(hidden, [], `${id}${big ? ' at 200 %' : ''}`);
+      // Not even partly: the focus ring is drawn around the control's edge.
+      assert.deepEqual(covered, [], `${id}${big ? ' at 200 %' : ''}: partly under the header`);
+
+      // Focus a tool moves by script without scrolling (the timer does, to its
+      // status line, and then shows its read-out) is left where the tool put it.
+      const kept = await site.page.evaluate(async () => {
+        const header = document.querySelector('.site-header').getBoundingClientRect();
+        const el = document.querySelector('#app input, #app select, #app textarea');
+        window.scrollTo(0, el.getBoundingClientRect().top + window.scrollY - header.height / 2);
+        const y = window.scrollY;
+        const under = el.getBoundingClientRect().top < header.bottom;
+        el.focus({ preventScroll: true });
+        await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+        return { under, focused: document.activeElement === el, moved: window.scrollY - y };
+      });
+      assert.deepEqual(kept, { under: true, focused: true, moved: 0 }, `${id}${big ? ' at 200 %' : ''}: focus({ preventScroll: true })`);
     }
   } finally {
     await site.close();

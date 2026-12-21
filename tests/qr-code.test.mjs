@@ -1242,6 +1242,20 @@ test('colours that will not scan are flagged in words, and options can be reset'
 test('"Copy image" puts a PNG on the clipboard, and is absent where that is impossible', async () => {
   const site = await open({ contextOptions: { permissions: ['clipboard-read', 'clipboard-write'] } });
   const { page } = site;
+  // Headless Firefox and WebKit keep only text on their clipboards: an image
+  // written there reads back as nothing (no item in Firefox, an item without
+  // types in WebKit), whatever page writes it and however. There the test
+  // reads what the tool hands to the clipboard; Chromium reads the clipboard.
+  const textOnlyClipboard = (process.env.BENRI_BROWSER || 'chromium') !== 'chromium';
+  if (textOnlyClipboard) {
+    await page.addInitScript(() => {
+      const write = navigator.clipboard.write.bind(navigator.clipboard);
+      navigator.clipboard.write = (items) => {
+        window.__written = items;
+        return write(items);
+      };
+    });
+  }
   try {
     await site.goto('qr-code');
     const copy = page.locator(`${TOOL} [data-qr="copy"]`);
@@ -1252,12 +1266,12 @@ test('"Copy image" puts a PNG on the clipboard, and is absent where that is impo
     await page.bringToFront();
     await copy.click();
     await page.waitForFunction(() => document.getElementById('toast').textContent === 'Image copied');
-    const clip = await page.evaluate(async () => {
-      const items = await navigator.clipboard.read();
+    const clip = await page.evaluate(async (written) => {
+      const items = written ? window.__written : await navigator.clipboard.read();
       const blob = await items[0].getType('image/png');
       const bitmap = await createImageBitmap(blob);
       return { types: items[0].types, width: bitmap.width, height: bitmap.height };
-    });
+    }, textOnlyClipboard);
     assert.deepEqual(clip, { types: ['image/png'], width: 1024, height: 1024 });
     assert.deepEqual(site.errors, []);
   } finally {
@@ -1370,6 +1384,28 @@ test('mounts in all ten languages at 320 px with no errors and no sideways scrol
 
 // --------------------------------------------------- review regressions ----
 
+// Playwright's WebKit takes a screenshot by putting a <style> element into the
+// page for that moment, and the page's Content-Security-Policy refuses it
+// (WebKit reports that in the console; Chromium and Firefox apply theirs out
+// of the page's reach). The tool itself never adds a <style>, not even inside
+// an SVG (the code on screen is a PNG): that is checked, and only that one
+// report, made while the screenshot is taken, is set aside.
+const INJECTED_STYLE =
+  "console: Refused to apply a stylesheet because its hash, its nonce, or 'unsafe-inline' does not appear in the style-src directive of the Content Security Policy.";
+async function screenshotOf(site, locator) {
+  assert.equal(await site.page.locator('style').count(), 0, 'no <style> element of its own on the page');
+  const before = site.errors.length;
+  const bytes = await locator.screenshot();
+  await site.page.evaluate(() => 0); // any console message sent during the screenshot has arrived by now
+  if ((process.env.BENRI_BROWSER || 'chromium') === 'webkit') {
+    const during = site.errors.splice(before);
+    const injected = during.indexOf(INJECTED_STYLE);
+    if (injected !== -1) during.splice(injected, 1);
+    site.errors.push(...during);
+  }
+  return bytes;
+}
+
 /** RGBA pixels of a screenshot (8-bit RGB or RGBA PNG, any filter). */
 function readScreenshot(bytes) {
   const buf = Buffer.from(bytes);
@@ -1425,7 +1461,7 @@ test('on screen the code stays dark on light with its quiet zone, in the dark th
       await waitForCode(page);
       // What a camera pointed at the screen would see: only the frame, so
       // the quiet zone has to come from the picture itself.
-      const shot = readScreenshot(await page.locator(`${TOOL} .qr-frame`).screenshot());
+      const shot = readScreenshot(await screenshotOf(site, page.locator(`${TOOL} .qr-frame`)));
       assert.equal(scan(shot)?.text, url, JSON.stringify(contextOptions));
       // The corner of the picture inside the frame's border is light.
       const inset = 3;
@@ -1829,7 +1865,7 @@ test('with a margin under 4 the code on screen still has 4 squares of its own ba
         const frame = page.locator(`${TOOL} .qr-frame`);
         const box = await frame.boundingBox();
         const img = await page.locator(`${TOOL} .qr-image`).boundingBox();
-        const shot = readScreenshot(await frame.screenshot());
+        const shot = readScreenshot(await screenshotOf(site, frame));
         // Where the code's squares are on the screenshot.
         const square = img.width / (qr.size + 2 * margin);
         const left = img.x - box.x + margin * square;
